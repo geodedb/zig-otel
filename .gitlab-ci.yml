@@ -27,7 +27,7 @@ default:
   tags:
     - company
     - linux
-    - x86
+    - amd64
 
 include:
   - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.64.2
@@ -39,15 +39,15 @@ include:
   # Security scanning
   - component: gitlab.devnw.com/platform/ci-catalog/security-gitleaks@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
 
   # SBOM
   - component: gitlab.devnw.com/platform/ci-catalog/sbom-generate@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
   - component: gitlab.devnw.com/platform/ci-catalog/sbom-scan@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
 
   # Release
   - component: gitlab.devnw.com/platform/ci-catalog/release-semantic@v1.58.0
@@ -57,19 +57,19 @@ include:
       release_auth: job_token
     # x86: create-release runs the amd64-only release-cli image; on the ARM
     # Lab runners it fails with "exec format error" (v0.1.25 tag pipeline).
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
 
   # Zig formatting (Linux).
   - component: gitlab.devnw.com/platform/ci-catalog/zig-format@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       zig_version: "0.16.0"
       paths: "src/ test/ tools/ examples/ build.zig"
 
   # Zig build (Linux): static lib + CLI + check-compile.
   - component: gitlab.devnw.com/platform/ci-catalog/zig-build@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       stage: build
       zig_version: "0.16.0"
       build_options: "build check"
@@ -77,41 +77,41 @@ include:
   # Zig tests — Linux matrix across optimize modes + integration + stress.
   - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       zig_version: "0.16.0"
       job_suffix: "-unit-debug"
       test_step: "test"
       optimize: "Debug"
   - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       zig_version: "0.16.0"
       job_suffix: "-unit-releasesafe"
       test_step: "test"
       optimize: "ReleaseSafe"
   - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       zig_version: "0.16.0"
       job_suffix: "-unit-releasefast"
       test_step: "test"
       optimize: "ReleaseFast"
   - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       zig_version: "0.16.0"
       job_suffix: "-unit-releasesmall"
       test_step: "test"
       optimize: "ReleaseSmall"
   - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       zig_version: "0.16.0"
       job_suffix: "-integration"
       test_step: "test-integration"
   - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       zig_version: "0.16.0"
       job_suffix: "-stress"
       test_step: "test-stress"
@@ -120,7 +120,7 @@ include:
   # budget; timeout: is GitLab's job cap.
   - component: gitlab.devnw.com/platform/ci-catalog/zig-fuzz@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       zig_version: "0.16.0"
       test_step: "test"
       test_options: "--fuzz"
@@ -183,7 +183,7 @@ include:
       tags: ["company", "windows"]
   - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
 
 variables:
   ZIG_VERSION: "0.16.0"
@@ -428,7 +428,7 @@ scale-bench:
 hook-env-regression:
   stage: lint
   image: python:3.15-slim-bookworm
-  tags: [company, linux, x86]
+  tags: [company, linux, amd64]
   before_script:
     - apt-get update -qq && apt-get install -y --no-install-recommends git
   script:

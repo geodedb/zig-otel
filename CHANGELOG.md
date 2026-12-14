@@ -392,6 +392,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scope. OTLP wire output groups spans correctly under their
   originating `ScopeSpans`. (GAP #1, #3)
 
+## [0.1.31] - 2026-12-14
+
+### Changed
+
+- Update TLS to v0.1.29 and grpc-zig to v0.1.17 with verified package hashes for SONNY-6477 dependency convergence.
+
 ## [0.1.30] - 2026-11-17
 
 ### Changed

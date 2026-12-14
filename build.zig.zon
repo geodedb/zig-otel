@@ -1,6 +1,6 @@
 .{
     .name = .otel,
-    .version = "0.1.30",
+    .version = "0.1.31",
     .fingerprint = 0x4d774a5496f74b07,
     .minimum_zig_version = "0.16.0",
     // Initial delivery is hermetic: stdlib + in-repo implementations only.
@@ -34,12 +34,12 @@
             .hash = "metrics-0.1.10-uPGXFvohAwDdPQYEp_QXrbFU69uLrYNiBCeN1jzdqj8p",
         },
         .tls = .{
-            .url = "git+https://gitlab.com/devnw/zig/tls.git?ref=v0.1.28#7c47cf94b2e505110027bd7d0ac4fbe6b1e5aa35",
-            .hash = "tls-0.1.28-mtEaLO8yKwAxN3fveAslKwXiuuErF7Eg17tQCezqoNSN",
+            .url = "git+https://gitlab.com/devnw/zig/tls.git?ref=v0.1.29#1680af4488706a01bfdd30fdb18495e8fc960095",
+            .hash = "tls-0.1.29-mtEaLO8yKwApUlhrmBsRb0VyVwHeWNRD1e7dpWgnQStd",
         },
         .grpc_zig = .{
-            .url = "git+https://gitlab.com/devnw/zig/grpc-zig.git?ref=v0.1.16#1e73a20c1796c3b5ea122f784c70bbe0518a479d",
-            .hash = "grpc_zig-0.1.16-7FnvpLMcCQBudY4wp5FufefXiFQYeJ_THNcjiSaUcP1g",
+            .url = "git+https://gitlab.com/devnw/zig/grpc-zig.git?ref=v0.1.17#785b12296053f913491f8c5706dd86a5b0f61cdf",
+            .hash = "grpc_zig-0.1.17-7FnvpGUiCQBfsBbrkHVVGap73bnDyR79VMwFAT6EED4i",
         },
         .thread_pool = .{
             .url = "git+https://gitlab.com/devnw/zig/thread-pool.git?ref=v0.2.11#666b7ac0cc8b92d5773df5e79ea4fd421bd77e99",

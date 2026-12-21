@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.32] - 2026-12-21
+
+### Changed
+
+- Align slog v0.1.17, json v0.1.23, yaml v0.1.12, config v0.1.20, metrics v0.1.11, tls v0.1.31, thread-pool v0.2.12 for Geode (SONNY-6477).
+
 ### Security
 
 - H-7 (#80) blocked operator-pending; rotation deadline 2026-05-03.

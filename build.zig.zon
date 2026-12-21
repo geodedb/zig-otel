@@ -1,6 +1,6 @@
 .{
     .name = .otel,
-    .version = "0.1.31",
+    .version = "0.1.32",
     .fingerprint = 0x4d774a5496f74b07,
     .minimum_zig_version = "0.16.0",
     // Initial delivery is hermetic: stdlib + in-repo implementations only.
@@ -10,40 +10,40 @@
     // build option (e.g. -Dotel_use_devnw_slog=true) in build.zig.
     .dependencies = .{
         .slog = .{
-            .url = "git+https://gitlab.com/devnw/zig/slog.git?ref=v0.1.16#b525a9e1784be2bc9d1c61da724deae84b514310",
-            .hash = "slog-0.1.16-SamED1H5BwCeK8xauLkBgS6gCBEgN6wWnhSLWW2tbPZy",
+            .url = "git+https://gitlab.devnw.com/zig/slog.git?ref=v0.1.17#2c039670c4c957a9647add4a4087449991355d77",
+            .hash = "slog-0.1.17-SamED1H5BwBQOxUavI5t7vh7xHt9Hwer8NMlp1McD8H0",
         },
         .json = .{
-            .url = "git+https://gitlab.com/devnw/zig/json.git?ref=v0.1.21#a73791a1fe2365949db02ba7eb5a4fb91fdd7f69",
-            .hash = "json-0.1.21-tOue4YaW6ACrNXeY2rLSDiON1ZH5jRpB_riq5dqzbKyP",
+            .url = "git+https://gitlab.devnw.com/zig/json.git?ref=v0.1.23#7151bc2cc2b58a9e509da26070c1899b0b496496",
+            .hash = "json-0.1.23-tOue4V7G6ADvLFg-QUS4TpKTBA-m95OU0sjlWQN26635",
         },
         .yaml = .{
-            .url = "git+https://gitlab.com/devnw/zig/yaml.git?ref=v0.1.11#080ce41549f85714e50c297676dcd5bdb276c188",
-            .hash = "yaml-0.1.11-lcW-hJ8sCABoerFNWFrCnSXOfs4QuKgOmp064Qu7yfsv",
+            .url = "git+https://gitlab.devnw.com/zig/yaml.git?ref=v0.1.12#2b4cf7551e091c6195fc7e4b5f2564c6c81916d4",
+            .hash = "yaml-0.1.12-lcW-hJ8sCACpj28SI-kR0PhO1ylwE9XSmLy8u-HDDNhO",
         },
         .config = .{
-            .url = "git+https://gitlab.com/devnw/zig/config.git?ref=v0.1.19#25a1eba6d04340ec2b9a6f8efd22bec9d488c6ef",
-            .hash = "config-0.1.19-TiLumvqyDABNujdbGvFqsIj3aAt7LdDphgGhqdU31Y3q",
+            .url = "git+https://gitlab.devnw.com/zig/config.git?ref=v0.1.20#d46af517f21314690c350ac16ebca690da46c05b",
+            .hash = "config-0.1.20-TiLumvqyDAA6RtWc00BlWWciRSr4dzKyerDgEBzZQmxq",
         },
         .protobuf = .{
             .url = "git+https://gitlab.com/devnw/zig/protobuf.git?ref=v0.1.6#8d8dbd814c7f66862c91fbb9f362ffbc234042cd",
             .hash = "protobuf-0.1.6-0e82auWaKgDC4D1fIyd0DolpnGr0CF8oJZ6xwTSBuJFh",
         },
         .metrics = .{
-            .url = "git+https://gitlab.com/devnw/zig/metrics.git?ref=v0.1.10#bac700e8655c01891a0c23801f86a0a0adf484a8",
-            .hash = "metrics-0.1.10-uPGXFvohAwDdPQYEp_QXrbFU69uLrYNiBCeN1jzdqj8p",
+            .url = "git+https://gitlab.devnw.com/zig/metrics.git?ref=v0.1.11#30adeaa3aaac453a7936dad7daa0b310e6e30607",
+            .hash = "metrics-0.1.11-uPGXFvohAwADeVZJmhWug7utsmYZzBtzq9OUzmA1dr84",
         },
         .tls = .{
-            .url = "git+https://gitlab.com/devnw/zig/tls.git?ref=v0.1.29#1680af4488706a01bfdd30fdb18495e8fc960095",
-            .hash = "tls-0.1.29-mtEaLO8yKwApUlhrmBsRb0VyVwHeWNRD1e7dpWgnQStd",
+            .url = "git+https://gitlab.devnw.com/zig/tls.git?ref=v0.1.31#584e876bb0d52d43ec7d367e051fa63eb2a58a61",
+            .hash = "tls-0.1.31-mtEaLGp6KwCAf--d9SMwI6WsfEhUWwB6pARKH9Ok6NAe",
         },
         .grpc_zig = .{
             .url = "git+https://gitlab.com/devnw/zig/grpc-zig.git?ref=v0.1.17#785b12296053f913491f8c5706dd86a5b0f61cdf",
             .hash = "grpc_zig-0.1.17-7FnvpGUiCQBfsBbrkHVVGap73bnDyR79VMwFAT6EED4i",
         },
         .thread_pool = .{
-            .url = "git+https://gitlab.com/devnw/zig/thread-pool.git?ref=v0.2.11#666b7ac0cc8b92d5773df5e79ea4fd421bd77e99",
-            .hash = "thread_pool-0.2.11-11B1Bk2GegC5mn18xNrkmF0lMrgrWqijO7PXmftrkuSe",
+            .url = "git+https://gitlab.devnw.com/zig/thread-pool.git?ref=v0.2.12#b748ea2d92f93a5a6d3d06a09ab68d826843dc4c",
+            .hash = "thread_pool-0.2.12-11B1BhuZegCe49NH3tHneX-Q3yo4aXD4jaUJi5c654Jt",
         },
     },
     .paths = .{

@@ -174,7 +174,7 @@ test "threads that share a sequence get each ID equally often" {
     inline for (.{ draw.traces, draw.spans }) |drawFn| {
         try drawInThreads(ids, &sequence, drawFn);
         var counts: [id_count]u32 = @splat(0);
-        for (ids) |i| counts[i] += 1;
+        for (ids) |i| counts[@intCast(i)] += 1;
         for (counts) |count| try std.testing.expectEqual(@as(u32, thread_count * rounds), count);
     }
 }

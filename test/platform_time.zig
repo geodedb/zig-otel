@@ -79,7 +79,8 @@ test "seeds come from the system random source, not the fallback" {
     try std.testing.expectEqual(before.fallback, after.fallback);
 
     _ = id.Random.initFromCsprng();
-    try std.testing.expect(id.seedReads().system > after.system);
+    // One read per 64 bits of state: fewer would make IDs collide more often.
+    try std.testing.expectEqual(after.system + 3, id.seedReads().system);
     try std.testing.expectEqual(before.fallback, id.seedReads().fallback);
 }
 

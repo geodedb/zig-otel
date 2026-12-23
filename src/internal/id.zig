@@ -125,34 +125,38 @@ pub const IdGenerator = struct {
     }
 };
 
-/// Cheap, non-crypto IDs. Callers who need crypto-quality randomness should
-/// plug in their own generator.
+/// Cheap IDs that are random enough to be unique, but neither secret nor
+/// cryptographic: whoever sees a few of them may be able to compute the
+/// others. Callers who need more should plug in their own generator.
 ///
-/// One generator may be shared by any number of threads: each ID is a keyed
-/// mix (SplitMix64) of an atomic counter, so no two draws can see the same
-/// state. All span IDs of one generator are distinct, not just probably.
-/// After `fork` parent and child continue with different IDs.
+/// Any number of threads may share one generator, and after `fork` parent and
+/// child continue with different IDs. For how likely an ID repeats, see
+/// `words`.
 pub const Random = struct {
     // fips-exempt: non-security — trace/span ID generation; W3C correlation IDs,
     // not secrets or keys (see doc-comment above).
     start: u64,
-    key: u64,
-    /// The process that created the generator, see `fork_token`.
-    origin: usize,
-    /// Alone on its cache line, because every draw also reads the fields above.
-    counter: Counter align(std.atomic.cache_line) = .{},
+    /// One per half of a trace ID, each combined with its half of the
+    /// `fork_token` of the process that created the generator.
+    keys: [2]u64,
+    counter: Counter = .{},
 
     /// Deterministic: within one thread, the same seed gives the same IDs.
+    /// All three words of the state are derived from `seed`, so generators
+    /// with random seeds repeat each other's IDs with the probability that
+    /// 64-bit seeds are equal, not that of 128-bit IDs.
     pub fn init(seed: u64) Random {
         const start = mix64(seed);
-        // Not `mix64(start)`: that is the first position in `next`, and the
+        // Not `mix64(start)`: that is the first position in `words`, and the
         // two would cancel out.
-        return .{ .start = start, .key = mix64(~start), .origin = fork_token.current() };
+        const first = mix64(~start);
+        return initFromWords(start, .{ first, mix64(~first) });
     }
 
-    /// GAP-SEC-H-5: 128 bits from the OS CSPRNG, so that generators repeat
-    /// each other's IDs only by chance, in one process or in several. Use
-    /// this in production.
+    /// GAP-SEC-H-5: all three words of the state come from the OS CSPRNG, so
+    /// that generators, in one process or in several, repeat each other's
+    /// IDs only by chance. That makes the IDs unique, not secret. Use this in
+    /// production.
     ///
     /// Not covered: a weaker seed when the OS source fails (see
     /// `csprngU64`), copies of this struct, and copies of a whole process
@@ -160,7 +164,12 @@ pub const Random = struct {
     /// snapshots of virtual machines or Cygwin's `fork` on Windows. Those
     /// continue with the same IDs.
     pub fn initFromCsprng() Random {
-        return .{ .start = csprngU64(), .key = csprngU64(), .origin = fork_token.current() };
+        return initFromWords(csprngU64(), .{ csprngU64(), csprngU64() });
+    }
+
+    fn initFromWords(start: u64, keys: [2]u64) Random {
+        const process = fork_token.current();
+        return .{ .start = start, .keys = .{ keys[0] ^ process[0], keys[1] ^ process[1] } };
     }
 
     pub fn generator(self: *Random) IdGenerator {
@@ -182,45 +191,82 @@ pub const Random = struct {
         }
     }
 
-    /// Two words that belong to one step of the counter. The first is a
-    /// bijection of the counter and therefore never repeats.
     fn next(self: *Random) [2]u64 {
-        const position = mix64(self.start +% self.counter.next());
         const process = fork_token.current();
-        const key = if (process == self.origin) self.key else self.key ^ mix64(self.origin ^ process);
-        return .{ mix64(position ^ key), mix64(position ^ ~key) };
+        return self.words(self.counter.next(@truncate(process[0])), process);
+    }
+
+    /// The two halves of a trace ID; a span ID is the first. `process` is the
+    /// token of the calling process, which cancels out in the one that
+    /// created the generator.
+    ///
+    /// `mix64` is a bijection, and so is adding or xoring a constant. Hence:
+    /// - In one process the first half never repeats, whichever threads draw,
+    ///   because no two get the same `count`.
+    /// - For any `count` and `keys[0]`, `start` and `keys[1]` map one to one
+    ///   to the pair. With a random seed each trace ID is therefore uniform
+    ///   over 128 bits, and two IDs of independent generators are equal with
+    ///   probability 2^-128. For span IDs it is 2^-64.
+    /// - After `fork` each half depends on its own random half of the new
+    ///   token, so the same holds between the processes, up to the bits that
+    ///   the token lacks (see `fork_token`).
+    fn words(self: *const Random, count: u64, process: [2]u64) [2]u64 {
+        const position = mix64(self.start +% count);
+        return .{
+            mix64(position ^ self.keys[0] ^ process[0]),
+            mix64(position +% (self.keys[1] ^ process[1])),
+        };
     }
 };
 
-const Counter = if (@bitSizeOf(usize) >= 64) WideCounter else SplitCounter;
+const Counter = if (@bitSizeOf(usize) >= 64) AtomicCounter else LockedCounter;
 
-const WideCounter = struct {
+const AtomicCounter = struct {
     value: std.atomic.Value(u64) = .init(0),
 
-    fn next(self: *WideCounter) u64 {
+    fn next(self: *AtomicCounter, _: u32) u64 {
         return self.value.fetchAdd(1, .monotonic);
     }
 };
 
-/// Counts to 2^63 on systems that have only 32-bit atomics. Not a lock: one
-/// that another thread holds during `fork` would stay locked in the child.
+/// For systems that have only 32-bit atomics. Two atomic halves cannot
+/// replace the lock: a thread that sleeps between them while others draw 2^31
+/// values combines halves that do not belong together.
 ///
-/// `halves` counts how often `low` has entered a new half of its range. It
-/// lags behind `low` for a moment, but the half that `low` is in tells
-/// whether to round up or down, so the lag does no harm.
-const SplitCounter = struct {
-    low: std.atomic.Value(u32) = .init(1),
-    halves: std.atomic.Value(u32) = .init(0),
+/// The lock names the process of its holder. `fork` copies it, but not the
+/// thread that would release it, so a child takes over a lock of another
+/// process. It may find `value` half written, which does no harm: its IDs
+/// differ from those of its parent for any count.
+///
+/// A signal handler that draws an ID while its own thread does waits forever.
+const LockedCounter = struct {
+    value: u64 = 0,
+    holder: std.atomic.Value(u32) = .init(unlocked),
 
-    const half = 1 << 31;
+    /// No half of a `fork_token` ends in 32 zero bits on 32-bit systems.
+    const unlocked = 0;
 
-    fn next(self: *SplitCounter) u64 {
-        const low = self.low.fetchAdd(1, .monotonic);
-        if (low % half == 0) _ = self.halves.fetchAdd(1, .monotonic);
-        const halves = self.halves.load(.monotonic);
-        const high = if (low < half) (halves +% 1) / 2 else halves / 2;
-        return @as(u64, high) << 32 | low;
+    fn next(self: *LockedCounter, process: u32) u64 {
+        self.lock(process);
+        defer self.holder.store(unlocked, .release);
+        const value = self.value;
+        self.value = value +% 1;
+        return value;
     }
+
+    fn lock(self: *LockedCounter, process: u32) void {
+        while (true) {
+            const seen = self.holder.load(.monotonic);
+            if (seen != process and self.holder.cmpxchgWeak(seen, process, .acquire, .monotonic) == null) return;
+            // The holder may wait for this processor.
+            if (can_yield) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        }
+    }
+
+    const can_yield = switch (builtin.os.tag) {
+        .linux, .windows => true,
+        else => false,
+    };
 };
 
 /// Seed for trace IDs (GAP-SEC-H-5) and exporter backoff jitter
@@ -463,28 +509,20 @@ test "sequence generator yields preset IDs" {
     try std.testing.expectEqualSlices(u8, &.{ 16, 17, 18, 19, 20, 21, 22, 23 }, s.bytes[0..]);
 }
 
-test "the 32-bit counter does not repeat when its low word wraps" {
-    // Start just before the middle and just before the end of the range.
-    for ([_]u32{ SplitCounter.half - 2, std.math.maxInt(u32) - 1 }, 0..) |low, halves| {
-        var counter: SplitCounter = .{ .low = .init(low), .halves = .init(@intCast(halves)) };
-        for (0..4) |i| try std.testing.expectEqual(@as(u64, low) + i, counter.next());
-    }
-}
-
 test "the 32-bit counter counts right when threads carry into its high word" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const thread_count = 8;
     const draws = 1000;
     const Worker = struct {
-        fn run(counter: *SplitCounter, waiting: *std.atomic.Value(u32), out: *[draws]u64) void {
+        fn run(counter: *LockedCounter, waiting: *std.atomic.Value(u32), out: *[draws]u64) void {
             _ = waiting.fetchSub(1, .acq_rel);
             while (waiting.load(.acquire) != 0) std.Thread.yield() catch {};
-            for (out) |*value| value.* = counter.next();
+            for (out) |*value| value.* = counter.next(1);
         }
     };
     for (0..200) |_| {
         const start = std.math.maxInt(u32) - thread_count * draws / 2;
-        var counter: SplitCounter = .{ .low = .init(start), .halves = .init(1) };
+        var counter: LockedCounter = .{ .value = start };
         var waiting: std.atomic.Value(u32) = .init(thread_count);
         var values: [thread_count][draws]u64 = undefined;
         var threads: [thread_count]std.Thread = undefined;
@@ -497,13 +535,27 @@ test "the 32-bit counter counts right when threads carry into its high word" {
     }
 }
 
-test "the 32-bit counter tolerates a late update of its high word" {
-    const half: u32 = SplitCounter.half;
-    // `low` entered the next half, but `halves` still has the old value.
-    var middle: SplitCounter = .{ .low = .init(half + 5), .halves = .init(0) };
-    try std.testing.expectEqual(@as(u64, half) + 5, middle.next());
-    var wrapped: SplitCounter = .{ .low = .init(5), .halves = .init(1) };
-    try std.testing.expectEqual((@as(u64, 1) << 32) + 5, wrapped.next());
+test "the 32-bit counter takes over the lock of another process" {
+    var counter: LockedCounter = .{ .value = 7, .holder = .init(1) };
+    try std.testing.expectEqual(@as(u64, 7), counter.next(2));
+    try std.testing.expectEqual(@as(u64, 8), counter.next(2));
+}
+
+test "each half of a trace ID has its own seed word and half of the fork token" {
+    const random = Random.initFromWords(1, .{ 2, 3 });
+    const process = fork_token.current();
+    const ids = random.words(0, process);
+
+    const other_seeds = [2]Random{ .initFromWords(1, .{ 4, 3 }), .initFromWords(1, .{ 2, 4 }) };
+    const other_tokens = [2][2]u64{ .{ ~process[0], process[1] }, .{ process[0], ~process[1] } };
+    for (other_seeds, other_tokens, 0..) |other, token, half| {
+        for ([_][2]u64{ other.words(0, process), random.words(0, token) }) |changed| {
+            try std.testing.expect(changed[half] != ids[half]);
+            try std.testing.expectEqual(ids[1 - half], changed[1 - half]);
+        }
+    }
+    const other_start = Random.initFromWords(5, .{ 2, 3 }).words(0, process);
+    try std.testing.expect(other_start[0] != ids[0] and other_start[1] != ids[1]);
 }
 
 test "a seed consists of the bytes the source gave" {

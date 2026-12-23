@@ -206,11 +206,11 @@ pub const TracerProvider = struct {
             self.id_generator = g;
         } else {
             const random = try allocator.create(id_mod.Random);
-            // GAP-SEC-H-5: seed from the OS CSPRNG so trace IDs are
-            // unpredictable across processes and TracerProvider
-            // instances. The previous hardcoded 0xC0DE_C0DE made every
-            // run produce the same first ID stream, which lets an
-            // observer correlate traces across deployments.
+            // GAP-SEC-H-5: seed from the OS CSPRNG so that processes and
+            // TracerProvider instances do not repeat each other's IDs. The
+            // previous hardcoded 0xC0DE_C0DE made every run produce the
+            // same IDs. They are random enough to be unique, but not
+            // secret: an observer may compute further IDs from a few.
             random.* = id_mod.Random.initFromCsprng();
             self.default_random = random;
             self.id_generator = random.generator();

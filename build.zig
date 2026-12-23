@@ -374,8 +374,23 @@ pub fn build(b: *std.Build) void {
                 .imports = &imports,
             }),
         });
-        for ([_]*std.Build.Step.Compile{ t, identity }) |artifact| {
-            if (tsan) artifact.root_module.sanitize_thread = true;
+        // ENG-8165: `fork` and thread safety, which also differ with libc.
+        const uniqueness = b.addTest(.{
+            .name = if (link_libc == null) "id-uniqueness" else "id-uniqueness-libc",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/id_uniqueness.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = link_libc,
+                .imports = &imports,
+            }),
+        });
+        for ([_]*std.Build.Step.Compile{ t, identity, uniqueness }) |artifact| {
+            if (tsan) {
+                artifact.root_module.sanitize_thread = true;
+                // Zig's own x86_64 backend accepts the flag but instruments nothing.
+                artifact.use_llvm = true;
+            }
             unit_step.dependOn(&b.addRunArtifact(artifact).step);
             check_step.dependOn(&artifact.step);
         }

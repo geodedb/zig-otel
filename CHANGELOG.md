@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `MetricReaderConfig.interval_configured`, set when an export interval was
   configured, and `PeriodicMetricReader.stack_size` for the reader's thread
   (ENG-8138).
+- `OtlpHttpExporter.rejected_items` counts what the collector rejected in an
+  export that it accepted (`partial_success`). The export returns
+  `.partial_success`, and a warning at shutdown names the number (ENG-8138).
+- `failures` in `SimpleSpanProcessor` and `SimpleLogProcessor` counts failed
+  exports (ENG-8138).
 
 ### Changed
 
@@ -65,19 +70,24 @@ one more resource attribute, `service.name`.
   timeout of 0 therefore exports nothing.
 - `forceFlush` returns the error of an export that failed. Before, it reported
   success. The other batches, processors and readers still have their turn,
-  except that nothing more is sent after a timeout.
+  except that nothing more is sent after a timeout. The simple processors
+  return the latest error since the previous `forceFlush`, and log one warning
+  with the number of lost spans or log records at shutdown.
 - Shutting down a tracer provider takes up to 5 seconds, which includes an
   export that is already running, on any thread. It does not try again after
   an export that timed out. What is left is dropped and counted in
   `BatchSpanProcessor.dropped`, and a warning names the number of spans. The
   metric reader gives a running export 5 seconds, and then as much to its last
   one. An exporter written by users has to observe the limit itself; shutdown
-  waits for it, because it still uses the spans.
+  waits for it without a limit, because it still uses the spans.
+- An OTLP export that gives up its retries because its time is over returns
+  `error.Timeout`. `error.RetryExhausted` is left for exports that used up
+  their attempts or were refused.
 - `BatchSpanProcessor` drops spans that end after its shutdown. `dropped` also
   counts the spans of failed exports.
 - Of an OTLP/HTTP response, the SDK reads only the first 1024 bytes, does not
   ask for compression and closes the connection. A response with a status but
-  an incomplete body counts by its status.
+  an incomplete body or an unknown content encoding counts by its status.
 - Every field of the `Config` passed to `resolve` that differs from its
   default overrides the environment and YAML. Before, the metric and log
   endpoints, protocol, headers, timeouts, batch settings, propagator and log
@@ -97,6 +107,11 @@ one more resource attribute, `service.name`.
 
 - A collector that broke off or corrupted the body of its response crashed the
   program in builds with `-Dotel_use_devnw_tls=true` (ENG-8138).
+- A `BatchSpanProcessor` could be freed while a thread that had just ended a
+  span was still in it (ENG-8138).
+- OTLP/HTTP waited for the body of a 204 response, took an interim response
+  such as 103 for the answer, and did not read an answer that came before the
+  request was complete (ENG-8138).
 - A `BatchSpanProcessor` of the caller could use the spans of its provider
   after the provider was gone (ENG-8138).
 - Exporters built by `sdk.exporter_factory` copy the endpoint and headers.

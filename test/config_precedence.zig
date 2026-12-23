@@ -165,7 +165,7 @@ test "sampler_arg in YAML may be quoted and must be a number" {
             try load(&cfg, allocator, source);
             try std.testing.expectEqual(0.75, cfg.traces.sampler_arg);
         }
-        for ([_][]const u8{ "often", "\"often\"", "\"\"", "true" }) |value| {
+        for ([_][]const u8{ "often", "\"often\"", "\"\"", "\"null\"", "'~'", "true" }) |value| {
             const source = try std.fmt.allocPrint(allocator, "traces:\n  sampler_arg: {s}\n", .{value});
             defer allocator.free(source);
             var cfg: Config = .{};

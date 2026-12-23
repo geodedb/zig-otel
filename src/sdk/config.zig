@@ -1145,6 +1145,7 @@ const devnw_loader = if (build_options.use_devnw_config) struct {
         }
         if (docs.len == 0) return;
 
+        tagQuotedSamplerArg(docs[0].inner.nodes.items);
         var root = try devnw_yaml.resolveToValue(allocator, &docs[0], .{});
         defer devnw_yaml.freeValue(allocator, &root);
 
@@ -1177,6 +1178,20 @@ const devnw_loader = if (build_options.use_devnw_config) struct {
         if (lookupTable(top, "logger_provider") orelse lookupTable(top, "logs")) |t| {
             if (lookupString(t, "exporter")) |s| cfg.logs.exporter = ExporterKind.fromString(s);
             if (lookupString(t, "endpoint")) |s| try setOwnedEndpoint(&cfg.logs.otlp, allocator, s);
+        }
+    }
+
+    /// Quoted scalars are strings in YAML, but `resolveToValue` ignores the
+    /// quotes and reads "" or "null" as null, which would mean not set.
+    fn tagQuotedSamplerArg(nodes: anytype) void {
+        for (nodes) |node| {
+            if (node != .m) continue;
+            for (node.m.items) |pair| {
+                const key = nodes[pair.k];
+                if (key != .s or !std.mem.eql(u8, key.s.v, "sampler_arg")) continue;
+                const value = &nodes[pair.v];
+                if (value.* == .s and value.s.style != .plain) value.s.meta.tag = "tag:yaml.org,2002:str";
+            }
         }
     }
 

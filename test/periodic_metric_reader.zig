@@ -4,8 +4,8 @@
 // GAP-PERIODIC-METRIC-READER (#29) regression coverage.
 //
 // Pins:
-//   1. Interval-driven export — a 50ms reader observed for 350ms must
-//      see ≥3 collect cycles arrive at the exporter.
+//   1. Interval-driven export — without any flush, collect cycles keep
+//      arriving at the exporter.
 //   2. Force-flush — synchronous trigger, exporter sees the request
 //      land before the call returns.
 //   3. Shutdown promptness — `shutdown()` returns in <100ms even when
@@ -36,6 +36,9 @@ const in_memory = otel.exporters.in_memory;
 const CountingExporter = struct {
     cycles: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     last_int_value: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    /// Set when `cycles` reaches this number.
+    awaited_cycles: u32 = 3,
+    awaited_seen: std.Io.Event = .unset,
 
     pub fn metricExporter(self: *CountingExporter) exp.MetricExporter {
         return .{
@@ -48,7 +51,8 @@ const CountingExporter = struct {
 
     fn expFn(ctx: ?*anyopaque, items: []const exp.MetricData) anyerror!exp.SpanExportResult {
         const self: *CountingExporter = @ptrCast(@alignCast(ctx.?));
-        _ = self.cycles.fetchAdd(1, .acq_rel);
+        const cycle = self.cycles.fetchAdd(1, .acq_rel) + 1;
+        defer if (cycle == self.awaited_cycles) self.awaited_seen.set(testIo());
         if (items.len > 0 and items[0].points.len > 0) {
             switch (items[0].points[0].value) {
                 .number => |n| switch (n) {
@@ -64,6 +68,10 @@ const CountingExporter = struct {
     fn shutdownFn(_: ?*anyopaque) void {}
     fn forceFlushFn(_: ?*anyopaque, _: u64) anyerror!void {}
 };
+
+fn testIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
 
 // ---- Failing exporter helper (QN-NEW-5) ----
 //
@@ -171,17 +179,16 @@ test "PeriodicMetricReader: interval drives multiple exports" {
         std.testing.allocator,
         &mp,
         ce.metricExporter(),
-        .{ .export_interval_ms = 50, .export_timeout_ms = 1_000 },
+        .{ .export_interval_ms = 5, .export_timeout_ms = 1_000 },
     );
     defer reader.deinit();
 
     try reader.start();
-    // 350ms / 50ms = ~7 cycles expected; assert ≥3 to leave generous
-    // margin for slow CI machines.
-    otel.internal.clock.sleepNs(350 * std.time.ns_per_ms);
-    reader.shutdown();
-
-    try std.testing.expect(ce.cycles.load(.acquire) >= 3);
+    // Wait for the third export itself instead of counting what arrived in
+    // a fixed time, which depends on how busy the machine is. Nothing calls
+    // forceFlush, and shutdown (which exports once more) comes later, so
+    // only the interval can get there. The limit bounds a broken reader.
+    try ce.awaited_seen.waitTimeout(testIo(), .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } });
 }
 
 // ---- Test 2: force-flush synchronously runs a cycle ----

@@ -208,11 +208,13 @@ pub const TracerProvider = struct {
         if (config.resource) |r| {
             resource_ptr = r;
         } else {
-            const owned = try allocator.create(Resource);
-            owned.* = try @import("resource.zig").defaultResource(allocator);
-            resource_ptr = owned;
+            resource_ptr = try resource_mod.createDefault(allocator);
             owns_resource = true;
         }
+        errdefer if (owns_resource) {
+            resource_ptr.deinit();
+            allocator.destroy(resource_ptr);
+        };
 
         const pool_ptr = try allocator.create(span_pool.Pool);
         errdefer allocator.destroy(pool_ptr);
@@ -243,6 +245,7 @@ pub const TracerProvider = struct {
             self.default_random = random;
             self.id_generator = random.generator();
         }
+        errdefer if (self.default_random) |random| allocator.destroy(random);
 
         if (config.processors.len > 0) {
             const owned = try allocator.alloc(exp.SpanProcessor, config.processors.len);
@@ -318,7 +321,7 @@ pub const TracerProvider = struct {
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Config) !TracerProvider {
         var owned = try exporter_factory.spanExporterFromConfig(allocator, cfg);
         errdefer if (owned) |*o| o.deinit();
-        const resource = try resource_mod.createFromSettings(allocator, cfg.service_name, cfg.resource_attributes);
+        const resource = try resource_mod.createFromSettings(allocator, cfg.service_name, cfg.resource_attributes, cfg.resourceAttributesEncoding());
         errdefer {
             resource.deinit();
             allocator.destroy(resource);

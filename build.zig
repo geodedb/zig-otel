@@ -277,6 +277,8 @@ pub fn build(b: *std.Build) void {
         // ENG-8138: resolved settings (sampler, resource, metric interval,
         // code overrides) take effect in the providers' exported output.
         "test/config_applied.zig",
+        // ENG-8138: precedence of code, YAML and environment.
+        "test/config_precedence.zig",
         // GAP-OBSERVABLE-INSTRUMENTS (#30): asynchronous Counter /
         // UpDownCounter / Gauge — callback registration, multi-callback
         // ordering, idempotent unregister, cumulative semantics.

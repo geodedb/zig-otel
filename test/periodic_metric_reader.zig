@@ -17,6 +17,7 @@
 //      end-to-end).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const otel = @import("otel");
 
 const sdk_metrics = otel.sdk.metrics;
@@ -393,4 +394,28 @@ test "PeriodicMetricReader: idempotent shutdown" {
     );
     reader.shutdown();
     reader.shutdown(); // double-shutdown is a no-op.
+}
+
+test "PeriodicMetricReader: a failed start can be repeated" {
+    // Without libc the stack is mapped directly, so an impossible size makes
+    // the thread fail to start.
+    if (builtin.os.tag != .linux or builtin.link_libc or builtin.single_threaded) return error.SkipZigTest;
+    var mp = try otel.sdk.metrics.MeterProvider.init(std.testing.allocator, .{});
+    defer mp.deinit();
+    const counter = try mp.meter(.{ .name = "restart" }).counter(.{ .name = "work", .kind = .counter });
+    counter.add(1, &.{});
+    var ce: CountingExporter = .{};
+    var reader = try otel.sdk.periodic_metric_reader.PeriodicMetricReader.init(
+        std.testing.allocator,
+        &mp,
+        ce.metricExporter(),
+        .{ .export_interval_ms = 5 },
+    );
+    defer reader.deinit();
+
+    reader.stack_size = 1 << 47;
+    try std.testing.expect(std.meta.isError(reader.start()));
+    reader.stack_size = std.Thread.SpawnConfig.default_stack_size;
+    try reader.start();
+    try ce.awaited_seen.waitTimeout(testIo(), .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } });
 }

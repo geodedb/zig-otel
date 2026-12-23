@@ -34,6 +34,7 @@
 // after the provider exists. Documented constraint, not a TODO.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const config_mod = @import("config.zig");
 const exp = @import("export.zig");
 const otlp_http_mod = @import("../exporters/otlp_http.zig");
@@ -216,7 +217,10 @@ pub fn logExporterFor(
 
 fn normalizeForHttp(otlp: OtlpConfig) OtlpConfig {
     var out = otlp;
-    if (out.protocol == .grpc) out.protocol = .http_protobuf;
+    if (out.protocol == .grpc) {
+        log.warn("OTLP protocol grpc is not supported by exporters built from configuration; using http/protobuf", .{});
+        out.protocol = .http_protobuf;
+    }
     return out;
 }
 
@@ -230,7 +234,12 @@ fn normalizeForGrpc(otlp: OtlpConfig) OtlpConfig {
 
 const OwnedOtlpHttp = OwnedOtlp(
     otlp_http_mod.OtlpHttpExporter,
-    if (build_options.use_devnw_tls) null else "OTLP/HTTP is configured, but this build cannot send: build with -Dotel_use_devnw_tls=true",
+    if (!build_options.use_devnw_tls)
+        "OTLP/HTTP is configured, but this build cannot send: build with -Dotel_use_devnw_tls=true"
+    else if (builtin.single_threaded)
+        "OTLP/HTTP exporters built from configuration do not send in single-threaded builds, where OTEL_EXPORTER_OTLP_TIMEOUT cannot be enforced"
+    else
+        null,
 );
 
 // Not connected on purpose. The gRPC client has never completed a call

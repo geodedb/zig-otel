@@ -115,6 +115,34 @@ test "parent-based samplers follow the parent and use their own root sampler" {
     }
 }
 
+/// Export a local span under a remote parent plus a child of that span.
+fn exportedFamily(sampler: []const u8, parent_sampled: bool) !usize {
+    var cfg = try resolveEnv(&.{.{ "OTEL_TRACES_SAMPLER", sampler }}, null);
+    defer cfg.deinit(allocator);
+    cfg.traces.exporter = .in_memory;
+    var tp = try TracerProvider.initFromConfig(allocator, &cfg);
+    defer tp.deinit();
+
+    const tracer = tp.tracer(.{ .name = "eng-8138" });
+    const local = try tracer.startSpan(remoteParent(parent_sampled), "local", .{});
+    const child = try tracer.startSpan(Context.empty().withSpan(local), "child", .{});
+    // The trace continues through the local span, recorded or not.
+    try std.testing.expectEqual(quarterId(0x40), child.context().trace_id);
+    try std.testing.expectEqual(parent_sampled, child.context().flags.sampled);
+    child.end(null);
+    local.end(null);
+    try tp.forceFlush(30_000);
+    const recorder: *Recorder = @ptrCast(@alignCast(tp.owned_exporter.?.state.?));
+    return recorder.spans.items.len;
+}
+
+test "parent-based samplers follow local parents too" {
+    if (build_options.otel_disabled) return error.SkipZigTest;
+    // Each root sampler would decide the opposite.
+    try std.testing.expectEqual(2, try exportedFamily("parentbased_always_off", true));
+    try std.testing.expectEqual(0, try exportedFamily("parentbased_always_on", false));
+}
+
 test "sampler names are matched without regard to case, unknown ones are ignored" {
     if (build_options.otel_disabled) return error.SkipZigTest;
     try std.testing.expectEqual(0, try exportedSpans(&.{.{ "OTEL_TRACES_SAMPLER", "ALWAYS_OFF" }}, null, &four_roots));
@@ -316,12 +344,14 @@ test "malformed resource attributes are discarded as a whole" {
     try expectAttribute("telemetry.sdk.name", "otel");
 }
 
-test "an unconfigured provider exports only the telemetry.sdk attributes" {
+test "an unconfigured provider adds only the attributes the specification requires" {
     var cfg: Config = .{};
     defer cfg.deinit(allocator);
     var tp = try TracerProvider.initFromConfig(allocator, &cfg);
     defer tp.deinit();
-    try std.testing.expectEqual(3, tp.resource.attributes.count());
+    // telemetry.sdk.name, .language and .version, and service.name.
+    try std.testing.expectEqual(4, tp.resource.attributes.count());
+    try std.testing.expectEqualStrings("unknown_service", tp.resource.attributes.getString("service.name").?);
 }
 
 test "service.name from the resource attributes counts as the service name" {
@@ -500,4 +530,58 @@ test "a propagator list survives without the environment map" {
     var bundle = try config.propagatorBundleFromConfig(allocator, &cfg, null);
     defer bundle.deinit();
     try std.testing.expectEqual(3, bundle.members.len);
+}
+
+// ---- Failures while building a provider -----------------------------------
+
+fn Building(comptime Provider: type) type {
+    return struct {
+        fn fromConfig(a: std.mem.Allocator, kind: config.ExporterKind) !void {
+            const cfg: Config = .{
+                .service_name = "checkout",
+                .resource_attributes = "team=blue",
+                .traces = .{ .exporter = kind, .sampler = .parentbased_traceidratio },
+                .metrics = .{ .exporter = kind },
+                .logs = .{ .exporter = kind },
+            };
+            var provider = try Provider.initFromConfig(a, &cfg);
+            provider.deinit();
+        }
+
+        fn fromDefaults(a: std.mem.Allocator) !void {
+            var provider = try Provider.init(a, .{});
+            provider.deinit();
+        }
+    };
+}
+
+test "providers free everything when an allocation fails" {
+    inline for (.{ TracerProvider, MeterProvider, LoggerProvider }) |Provider| {
+        const building = Building(Provider);
+        for ([_]config.ExporterKind{ .in_memory, .otlp_http, .none }) |kind| {
+            try std.testing.checkAllAllocationFailures(allocator, building.fromConfig, .{kind});
+        }
+        try std.testing.checkAllAllocationFailures(allocator, building.fromDefaults, .{});
+    }
+}
+
+// ---- Collectors that do not answer -----------------------------------------
+
+test "OTEL_EXPORTER_OTLP_TIMEOUT ends an export to a silent collector" {
+    if (build_options.otel_disabled or !build_options.use_devnw_tls) return error.SkipZigTest;
+    // The system completes the connection; nobody ever reads from it.
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io(), .{ .reuse_address = true });
+    defer listener.deinit(io());
+    var buf: [64]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+
+    var cfg = try resolveEnv(&.{ .{ "OTEL_LOGS_EXPORTER", "otlp" }, .{ "OTEL_EXPORTER_OTLP_TIMEOUT", "200" } }, .{
+        .logs = .{ .otlp = .{ .endpoint = endpoint, .allow_loopback = true } },
+    });
+    defer cfg.deinit(allocator);
+    var lp = try LoggerProvider.initFromConfig(allocator, &cfg);
+    defer lp.deinit();
+    // Without a limit this never returns.
+    lp.logger(.{ .name = "eng-8138" }).emit(.{ .severity = .info, .body = .{ .string = "work" } });
 }

@@ -87,11 +87,13 @@ pub const LoggerProvider = struct {
         if (config.resource) |r| {
             resource_ptr = r;
         } else {
-            const owned = try allocator.create(Resource);
-            owned.* = try @import("resource.zig").defaultResource(allocator);
-            resource_ptr = owned;
+            resource_ptr = try resource_mod.createDefault(allocator);
             owns = true;
         }
+        errdefer if (owns) {
+            resource_ptr.deinit();
+            allocator.destroy(resource_ptr);
+        };
         var self: LoggerProvider = .{
             .allocator = allocator,
             .config = config,
@@ -105,6 +107,7 @@ pub const LoggerProvider = struct {
             self.processors = owned;
         } else if (config.default_exporter) |exporter| {
             const lp = try allocator.create(SimpleLogProcessor);
+            errdefer allocator.destroy(lp);
             lp.* = SimpleLogProcessor.init(allocator, exporter, resource_ptr);
             self.default_processor = lp;
             const owned = try allocator.alloc(exp.LogProcessor, 1);
@@ -151,7 +154,7 @@ pub const LoggerProvider = struct {
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Config) !LoggerProvider {
         var owned = try exporter_factory.logExporterFromConfig(allocator, cfg);
         errdefer if (owned) |*o| o.deinit();
-        const resource = try resource_mod.createFromSettings(allocator, cfg.service_name, cfg.resource_attributes);
+        const resource = try resource_mod.createFromSettings(allocator, cfg.service_name, cfg.resource_attributes, cfg.resourceAttributesEncoding());
         errdefer {
             resource.deinit();
             allocator.destroy(resource);

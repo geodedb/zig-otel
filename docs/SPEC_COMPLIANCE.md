@@ -89,15 +89,15 @@ What `initFromConfig` does with each resolved setting. Tests are in
 | `OTEL_SDK_DISABLED` | `disabled` | All three providers hand out no-op handles |
 | `OTEL_LOG_LEVEL` | `log_level` | **None.** The SDK has no diagnostics logger; its warnings use `std.log`, scope `otel` |
 | `OTEL_TRACES_SAMPLER` | `traces.sampler` | All standard samplers except `jaeger_remote` and `xray`. Default `always_on`, where the specification says `parentbased_always_on`. Unknown names are reported and ignored |
-| `OTEL_TRACES_SAMPLER_ARG` | `traces.sampler_arg` | Ratio of the two ratio samplers. An invalid value is reported and treated as not set; an invalid value in YAML or code fails with `error.InvalidConfig` |
-| `OTEL_SERVICE_NAME` | `service_name` | `service.name` in the resource of all signals |
-| `OTEL_RESOURCE_ATTRIBUTES` | `resource_attributes` | Resource of all signals, percent-decoded; discarded as a whole when malformed |
+| `OTEL_TRACES_SAMPLER_ARG` | `traces.sampler_arg` | Ratio of the two ratio samplers. An invalid value is reported and treated as not set; in YAML or code, a value that is not a number from 0 to 1 fails with `error.InvalidConfig` |
+| `OTEL_SERVICE_NAME` | `service_name` | `service.name` in the resource of all signals; `unknown_service` when nothing sets it. Order: `service_name` in code, `service.name` in the attributes from code, YAML, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` |
+| `OTEL_RESOURCE_ATTRIBUTES` | `resource_attributes` | Resource of all signals, percent-decoded; discarded as a whole when malformed. Attributes from code are merged in by key and taken literally |
 | `OTEL_PROPAGATORS` | `propagator`, `propagator_list` | Used by `propagatorBundleFromConfig`; providers install no propagator |
 | `OTEL_{TRACES,METRICS,LOGS}_EXPORTER` | `*.exporter` | Selects the exporter. Default `console`, where the specification says `otlp`; metrics are exported only when an exporter was chosen. `otlp` sends with `-Dotel_use_devnw_tls=true`; `otlp_grpc` built from configuration **does not send** |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` and per-signal endpoints | `*.otlp.endpoint` | Base URL; the signal path is always appended |
-| `OTEL_EXPORTER_OTLP_PROTOCOL` | `*.otlp.protocol` | `http/protobuf` and `http/json`. The `http/json` body for **traces is not valid OTLP** and has no resource; use `http/protobuf` |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `*.otlp.protocol` | `http/protobuf` and `http/json`. `grpc` is **not supported** here: a warning is logged and `http/protobuf` is sent. The `http/json` body for **traces is not valid OTLP** and has no resource; use `http/protobuf` |
 | `OTEL_EXPORTER_OTLP_HEADERS` | `*.otlp.headers` | Sent with OTLP/HTTP |
-| `OTEL_EXPORTER_OTLP_TIMEOUT` | `*.otlp.timeout_ms` | **Not enforced** by the built-in transports; passed to a custom HTTP transport |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `*.otlp.timeout_ms` | Limits each OTLP/HTTP export with its retries, from name lookup to response; zero means the default (`src/exporters/otlp_http/deadline.zig`). Single-threaded builds cannot enforce it, so exporters built from configuration do not send there. Passed to a custom HTTP transport |
 | (code only) | `*.otlp.compression` | gzip for OTLP/HTTP (`test/otlp_compression.zig`) |
 | `OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | `bsp` | Applied. Zero means the default; a batch larger than the queue is reduced to it |
 | `OTEL_BSP_SCHEDULE_DELAY` | `bsp.schedule_delay_ms` | Only with `-Dotel_use_devnw_pool=true`. Other builds export when a batch is full, on `forceFlush` and on `deinit` |
@@ -105,6 +105,16 @@ What `initFromConfig` does with each resolved setting. Tests are in
 | `OTEL_METRIC_EXPORT_INTERVAL` | `metric_reader.export_interval_ms` | Interval of the metric reader; YAML `meter_provider.interval` sets the same value |
 | `OTEL_METRIC_EXPORT_TIMEOUT` | `metric_reader.export_timeout_ms` | **Not enforced** by the built-in exporters |
 | `file_format` (YAML) | `file_format` | Must not be empty; otherwise informational |
+
+Settings in the `Config` passed to `resolve` win over YAML, which wins over the
+environment. `resolve` cannot tell a value that equals its default from one
+left out, so such a value needs an entry in `Config.explicit`
+(`test/config_precedence.zig`).
+
+After `OTEL_EXPORTER_OTLP_TIMEOUT` the caller goes on, and the socket is shut
+down to end the request's thread. That thread can last longer while a name
+lookup or connect is pending, and on Windows until the peer closes the
+connection. At most 16 such threads exist; further exports then fail at once.
 
 Not read at all: attribute, span, event, link and log record limits
 (`OTEL_ATTRIBUTE_*`, `OTEL_SPAN_*`, `OTEL_EVENT_*`, `OTEL_LINK_*`,

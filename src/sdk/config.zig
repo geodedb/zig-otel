@@ -382,7 +382,7 @@ pub const MetricProviderConfig = struct {
     /// `.stdout` counts as chosen; set this flag to choose `.stdout`.
     exporter_configured: bool = false,
     /// Older name for `Config.metric_reader.export_interval_ms`, used only
-    /// while that field has its default value.
+    /// while that one is not configured.
     interval_ms: u64 = default_export_interval_ms,
     otlp: OtlpConfig = .{},
 
@@ -443,6 +443,49 @@ const default_export_interval_ms: u64 = 60_000;
 pub const MetricReaderConfig = struct {
     export_interval_ms: u64 = default_export_interval_ms,
     export_timeout_ms: u64 = 30_000,
+    /// Set when `export_interval_ms` was configured, so that the default
+    /// value counts too and `metrics.interval_ms` is not consulted.
+    interval_configured: bool = false,
+};
+
+/// Names for `Config.explicit`. `timeout` and `endpoint` and so on belong to
+/// the OTLP exporter of their signal.
+pub const Setting = enum {
+    disabled,
+    log_level,
+    propagator,
+    sampler,
+    sampler_arg,
+    traces_exporter,
+    metrics_exporter,
+    logs_exporter,
+    traces_endpoint,
+    traces_protocol,
+    traces_headers,
+    traces_timeout,
+    traces_compression,
+    traces_insecure,
+    traces_allow_loopback,
+    metrics_endpoint,
+    metrics_protocol,
+    metrics_headers,
+    metrics_timeout,
+    metrics_compression,
+    metrics_insecure,
+    metrics_allow_loopback,
+    logs_endpoint,
+    logs_protocol,
+    logs_headers,
+    logs_timeout,
+    logs_compression,
+    logs_insecure,
+    logs_allow_loopback,
+    bsp_schedule_delay_ms,
+    bsp_export_timeout_ms,
+    bsp_max_queue_size,
+    bsp_max_export_batch_size,
+    metric_export_interval,
+    metric_export_timeout,
 };
 
 pub const Config = struct {
@@ -454,6 +497,9 @@ pub const Config = struct {
     /// application's `std_options` decide what is shown.
     log_level: enum { trace, debug, info, warn, err } = .info,
     service_name: []const u8 = "",
+    /// `key=value` pairs separated by commas. In code, values are taken as
+    /// written, without percent-decoding, and `resolve` merges them by key
+    /// into those of the environment.
     resource_attributes: []const u8 = "",
     /// Providers do not install a propagator; build one from this setting
     /// with `propagatorBundleFromConfig`.
@@ -471,6 +517,12 @@ pub const Config = struct {
     /// PeriodicExportingMetricReader.
     /// GAP-ENV-METRIC-INTERVAL (#35).
     metric_reader: MetricReaderConfig = .{},
+    /// Only for a `Config` passed to `resolve`: settings that apply even
+    /// though they equal their default. `resolve` cannot tell a default
+    /// value written in code from one left out, so it otherwise keeps what
+    /// the environment or YAML says. For example, to always record:
+    /// `.{ .explicit = &.{.sampler} }`, with `sampler` left at `.always_on`.
+    explicit: []const Setting = &.{},
 
     // Ownership bookkeeping — set by loaders that duped from env / YAML.
     // Default Config{} uses static literals everywhere so the defaults
@@ -484,14 +536,19 @@ pub const Config = struct {
     /// interval replaced by the default.
     pub fn effectiveMetricReader(self: *const Config) MetricReaderConfig {
         const reader = self.metric_reader;
-        const interval = if (reader.export_interval_ms == default_export_interval_ms)
-            self.metrics.interval_ms
-        else
-            reader.export_interval_ms;
+        const configured = reader.interval_configured or reader.export_interval_ms != default_export_interval_ms;
+        const interval = if (configured) reader.export_interval_ms else self.metrics.interval_ms;
         return .{
             .export_interval_ms = if (interval == 0) default_export_interval_ms else interval,
             .export_timeout_ms = reader.export_timeout_ms,
+            .interval_configured = configured,
         };
+    }
+
+    /// `resolve` stores `resource_attributes` percent-encoded and owned. A
+    /// list assigned in code is taken as written.
+    pub fn resourceAttributesEncoding(self: *const Config) resource_mod.Encoding {
+        return if (self.resource_attributes_owned) .percent else .literal;
     }
 
     pub fn validate(self: *const Config) !void {
@@ -630,6 +687,11 @@ pub fn resolveWithEnvMap(allocator: std.mem.Allocator, user_overrides: ?Config, 
         }
     }
 
+    // Checked here once, so that the providers do not each report it.
+    if (!try resource_mod.checkAttributes(allocator, cfg.resource_attributes, .percent)) {
+        try setOwnedString(&cfg.resource_attributes, &cfg.resource_attributes_owned, allocator, "");
+    }
+
     if (user_overrides) |o| try applyOverrides(&cfg, allocator, o);
     try adoptServiceName(&cfg, allocator);
 
@@ -642,9 +704,8 @@ pub fn resolveWithEnvMap(allocator: std.mem.Allocator, user_overrides: ?Config, 
 /// `cfg.service_name` is empty then do not replace a configured name.
 fn adoptServiceName(cfg: *Config, allocator: std.mem.Allocator) !void {
     if (cfg.service_name.len > 0 or cfg.resource_attributes.len == 0) return;
-    var r = try resource_mod.fromSettings(allocator, "", cfg.resource_attributes);
-    defer r.deinit();
-    const name = r.attributes.getString(semconv.service_name) orelse return;
+    const name = try resource_mod.findAttribute(allocator, cfg.resource_attributes, .percent, semconv.service_name) orelse return;
+    defer allocator.free(name);
     try setOwnedString(&cfg.service_name, &cfg.service_name_owned, allocator, name);
 }
 
@@ -748,7 +809,7 @@ pub fn applyEnvFromMap(cfg: *Config, allocator: std.mem.Allocator, env_map: *con
     if (parseU32Env(env_map, "OTEL_BSP_MAX_EXPORT_BATCH_SIZE")) |n| cfg.bsp.max_export_batch_size = n;
 
     // GAP-ENV-METRIC-INTERVAL (#35): OTEL_METRIC_EXPORT_* env vars.
-    if (parseU64Env(env_map, "OTEL_METRIC_EXPORT_INTERVAL")) |ms| cfg.metric_reader.export_interval_ms = ms;
+    if (parseU64Env(env_map, "OTEL_METRIC_EXPORT_INTERVAL")) |ms| setMetricInterval(cfg, ms);
     if (parseU64Env(env_map, "OTEL_METRIC_EXPORT_TIMEOUT")) |ms| cfg.metric_reader.export_timeout_ms = ms;
 }
 
@@ -775,6 +836,13 @@ fn setMetricExporter(cfg: *Config, name: []const u8) void {
 fn setMetricInterval(cfg: *Config, ms: u64) void {
     cfg.metrics.interval_ms = ms;
     cfg.metric_reader.export_interval_ms = ms;
+    cfg.metric_reader.interval_configured = true;
+}
+
+/// A `sampler_arg` from YAML, already unquoted. Unlike the environment
+/// variable, a wrong value in a file is an error; `validate` checks its range.
+fn parseYamlRatio(value: []const u8) error{InvalidConfig}!f64 {
+    return std.fmt.parseFloat(f64, value) catch error.InvalidConfig;
 }
 
 /// Parse an env-var value as a `u64`. Returns `null` when the var is
@@ -879,7 +947,8 @@ fn applyTraceKey(cfg: *Config, allocator: std.mem.Allocator, key: []const u8, va
     if (std.mem.eql(u8, key, "sampler")) {
         applySampler(cfg, unquote(value));
     } else if (std.mem.eql(u8, key, "sampler_arg")) {
-        cfg.traces.sampler_arg = std.fmt.parseFloat(f64, value) catch cfg.traces.sampler_arg;
+        // YAML reads a missing value as null, which means not set.
+        if (value.len > 0) cfg.traces.sampler_arg = try parseYamlRatio(unquote(value));
     } else if (std.mem.eql(u8, key, "exporter")) {
         cfg.traces.exporter = ExporterKind.fromString(unquote(value));
     } else if (std.mem.eql(u8, key, "endpoint")) {
@@ -909,64 +978,100 @@ fn applyLogKey(cfg: *Config, allocator: std.mem.Allocator, key: []const u8, valu
     }
 }
 
+/// Apply the settings from code, which win over the environment and YAML. A
+/// field counts as set when it differs from its default or is listed in
+/// `o.explicit`. Slices in `o` belong to the caller and are copied, so that
+/// `Config.deinit` can free uniformly.
 fn applyOverrides(cfg: *Config, allocator: std.mem.Allocator, o: Config) !void {
-    // Code-supplied overrides are total: any field set to a non-default
-    // value wins. We treat empty strings/zero as "not set" for the
-    // ergonomically common cases. The override slices belong to the
-    // caller; we always dupe so `Config.deinit` can free uniformly.
-    if (o.disabled) cfg.disabled = true;
-    if (o.service_name.len > 0) {
-        try setOwnedString(&cfg.service_name, &cfg.service_name_owned, allocator, o.service_name);
-    }
-    if (o.resource_attributes.len > 0) {
-        try setOwnedString(&cfg.resource_attributes, &cfg.resource_attributes_owned, allocator, o.resource_attributes);
-    }
-    try applyOtlpOverrides(&cfg.traces.otlp, allocator, o.traces.otlp);
-    try applyOtlpOverrides(&cfg.metrics.otlp, allocator, o.metrics.otlp);
-    try applyOtlpOverrides(&cfg.logs.otlp, allocator, o.logs.otlp);
-    if (o.traces.exporter != .stdout) cfg.traces.exporter = o.traces.exporter;
-    if (o.metrics.exporterChosen()) {
-        cfg.metrics.exporter = o.metrics.exporter;
-        cfg.metrics.exporter_configured = true;
-    }
-    if (o.logs.exporter != .stdout) cfg.logs.exporter = o.logs.exporter;
-    if (o.traces.sampler != .always_on) cfg.traces.sampler = o.traces.sampler;
-    if (o.traces.sampler_arg != 1.0) cfg.traces.sampler_arg = o.traces.sampler_arg;
-
     const defaults: Config = .{};
     if (!std.mem.eql(u8, o.file_format, defaults.file_format)) {
         try setOwnedString(&cfg.file_format, &cfg.file_format_owned, allocator, o.file_format);
     }
-    overrideValue(&cfg.log_level, o.log_level, defaults.log_level);
-    overrideValue(&cfg.propagator, o.propagator, defaults.propagator);
-    if (o.propagator_list.len > 0) {
-        cfg.propagator = .composite;
-        try setOwnedString(&cfg.propagator_list, &cfg.propagator_list_owned, allocator, o.propagator_list);
+    try overrideResource(cfg, allocator, o);
+    override(&cfg.disabled, o.disabled, defaults.disabled, isExplicit(o, .disabled));
+    override(&cfg.log_level, o.log_level, defaults.log_level, isExplicit(o, .log_level));
+    override(&cfg.traces.sampler, o.traces.sampler, defaults.traces.sampler, isExplicit(o, .sampler));
+    override(&cfg.traces.sampler_arg, o.traces.sampler_arg, defaults.traces.sampler_arg, isExplicit(o, .sampler_arg));
+    override(&cfg.traces.exporter, o.traces.exporter, defaults.traces.exporter, isExplicit(o, .traces_exporter));
+    override(&cfg.logs.exporter, o.logs.exporter, defaults.logs.exporter, isExplicit(o, .logs_exporter));
+    if (o.metrics.exporterChosen() or isExplicit(o, .metrics_exporter)) {
+        cfg.metrics.exporter = o.metrics.exporter;
+        cfg.metrics.exporter_configured = true;
+    }
+
+    try overridePropagator(cfg, allocator, o);
+    inline for (.{ "traces", "metrics", "logs" }) |signal| {
+        try overrideOtlp(&@field(cfg, signal).otlp, allocator, o, signal);
     }
     inline for (@typeInfo(BatchSpanProcessorConfig).@"struct".fields) |field| {
-        overrideValue(&@field(cfg.bsp, field.name), @field(o.bsp, field.name), @field(defaults.bsp, field.name));
+        const explicit = isExplicit(o, @field(Setting, "bsp_" ++ field.name));
+        override(&@field(cfg.bsp, field.name), @field(o.bsp, field.name), @field(defaults.bsp, field.name), explicit);
     }
-    overrideValue(&cfg.metrics.interval_ms, o.metrics.interval_ms, defaults.metrics.interval_ms);
-    // The two interval fields are one setting; see `effectiveMetricReader`.
-    overrideValue(&cfg.metric_reader.export_interval_ms, o.effectiveMetricReader().export_interval_ms, defaults.metric_reader.export_interval_ms);
-    overrideValue(&cfg.metric_reader.export_timeout_ms, o.metric_reader.export_timeout_ms, defaults.metric_reader.export_timeout_ms);
+
+    const reader = o.effectiveMetricReader();
+    if (reader.interval_configured or o.metrics.interval_ms != defaults.metrics.interval_ms or isExplicit(o, .metric_export_interval)) {
+        setMetricInterval(cfg, reader.export_interval_ms);
+    }
+    override(&cfg.metric_reader.export_timeout_ms, reader.export_timeout_ms, defaults.metric_reader.export_timeout_ms, isExplicit(o, .metric_export_timeout));
 }
 
-fn applyOtlpOverrides(otlp: *OtlpConfig, allocator: std.mem.Allocator, o: OtlpConfig) !void {
+fn isExplicit(o: Config, setting: Setting) bool {
+    return std.mem.indexOfScalar(Setting, o.explicit, setting) != null;
+}
+
+fn override(dst: anytype, value: @TypeOf(dst.*), default: @TypeOf(dst.*), explicit: bool) void {
+    if (explicit or value != default) dst.* = value;
+}
+
+/// Merge the attributes from code into the configured ones. A `service.name`
+/// among them wins over the configured service name, like any value from code,
+/// and `o.service_name` wins over both.
+fn overrideResource(cfg: *Config, allocator: std.mem.Allocator, o: Config) !void {
+    if (o.resource_attributes.len > 0 and try resource_mod.checkAttributes(allocator, o.resource_attributes, .literal)) {
+        const merged = try resource_mod.mergeAttributes(allocator, cfg.resource_attributes, o.resource_attributes);
+        defer allocator.free(merged);
+        try setOwnedString(&cfg.resource_attributes, &cfg.resource_attributes_owned, allocator, merged);
+
+        if (try resource_mod.findAttribute(allocator, o.resource_attributes, .literal, semconv.service_name)) |name| {
+            defer allocator.free(name);
+            if (name.len > 0) try setOwnedString(&cfg.service_name, &cfg.service_name_owned, allocator, name);
+        }
+    }
+    if (o.service_name.len > 0) {
+        try setOwnedString(&cfg.service_name, &cfg.service_name_owned, allocator, o.service_name);
+    }
+}
+
+fn overridePropagator(cfg: *Config, allocator: std.mem.Allocator, o: Config) !void {
+    const defaults: Config = .{};
+    if (o.propagator_list.len == 0) {
+        if (o.propagator == defaults.propagator and !isExplicit(o, .propagator)) return;
+        cfg.propagator = o.propagator;
+        return setOwnedString(&cfg.propagator_list, &cfg.propagator_list_owned, allocator, "");
+    }
+    cfg.propagator = .composite;
+    try setOwnedString(&cfg.propagator_list, &cfg.propagator_list_owned, allocator, o.propagator_list);
+}
+
+fn overrideOtlp(otlp: *OtlpConfig, allocator: std.mem.Allocator, o: Config, comptime signal: []const u8) !void {
     const defaults: OtlpConfig = .{};
-    if (o.endpoint.len > 0 and !std.mem.eql(u8, o.endpoint, defaults.endpoint)) {
-        try setOwnedEndpoint(otlp, allocator, o.endpoint);
+    const code: OtlpConfig = @field(o, signal).otlp;
+    const endpoint_set = code.endpoint.len > 0 and !std.mem.eql(u8, code.endpoint, defaults.endpoint);
+    if (endpoint_set or isExplicit(o, @field(Setting, signal ++ "_endpoint"))) {
+        try setOwnedEndpoint(otlp, allocator, code.endpoint);
     }
-    if (o.headers) |headers| try setOwnedHeaders(otlp, allocator, headers);
-    overrideValue(&otlp.protocol, o.protocol, defaults.protocol);
-    overrideValue(&otlp.timeout_ms, o.timeout_ms, defaults.timeout_ms);
-    overrideValue(&otlp.compression, o.compression, defaults.compression);
-    overrideValue(&otlp.insecure, o.insecure, defaults.insecure);
-    overrideValue(&otlp.allow_loopback, o.allow_loopback, defaults.allow_loopback);
-}
-
-fn overrideValue(dst: anytype, value: @TypeOf(dst.*), default: @TypeOf(dst.*)) void {
-    if (value != default) dst.* = value;
+    if (code.headers) |headers| {
+        try setOwnedHeaders(otlp, allocator, headers);
+    } else if (isExplicit(o, @field(Setting, signal ++ "_headers"))) {
+        if (otlp.headers_owned) allocator.free(otlp.headers.?);
+        otlp.headers = null;
+        otlp.headers_owned = false;
+    }
+    override(&otlp.protocol, code.protocol, defaults.protocol, isExplicit(o, @field(Setting, signal ++ "_protocol")));
+    override(&otlp.timeout_ms, code.timeout_ms, defaults.timeout_ms, isExplicit(o, @field(Setting, signal ++ "_timeout")));
+    override(&otlp.compression, code.compression, defaults.compression, isExplicit(o, @field(Setting, signal ++ "_compression")));
+    override(&otlp.insecure, code.insecure, defaults.insecure, isExplicit(o, @field(Setting, signal ++ "_insecure")));
+    override(&otlp.allow_loopback, code.allow_loopback, defaults.allow_loopback, isExplicit(o, @field(Setting, signal ++ "_allow_loopback")));
 }
 
 fn stripComment(line: []const u8) []const u8 {
@@ -1043,13 +1148,15 @@ const devnw_loader = if (build_options.use_devnw_config) struct {
 
         if (lookupTable(top, "tracer_provider") orelse lookupTable(top, "traces")) |t| {
             if (lookupString(t, "sampler")) |s| applySampler(cfg, s);
-            if (lookupNumber(t, "sampler_arg")) |n| cfg.traces.sampler_arg = n;
+            if (lookupValue(t, "sampler_arg")) |v| try applySamplerArg(cfg, v);
             if (lookupString(t, "exporter")) |s| cfg.traces.exporter = ExporterKind.fromString(s);
             if (lookupString(t, "endpoint")) |s| try setOwnedEndpoint(&cfg.traces.otlp, allocator, s);
             if (lookupString(t, "protocol")) |s| {
                 if (Protocol.fromString(s)) |p| cfg.traces.otlp.protocol = p;
             }
-            if (lookupInt(t, "timeout")) |ms| cfg.traces.otlp.timeout_ms = @intCast(ms);
+            if (lookupInt(t, "timeout")) |n| {
+                if (std.math.cast(u64, n)) |ms| cfg.traces.otlp.timeout_ms = ms;
+            }
         }
         if (lookupTable(top, "meter_provider") orelse lookupTable(top, "metrics")) |t| {
             if (lookupString(t, "exporter")) |s| setMetricExporter(cfg, s);
@@ -1105,12 +1212,13 @@ const devnw_loader = if (build_options.use_devnw_config) struct {
         };
     }
 
-    fn lookupNumber(pairs: Pairs, key: []const u8) ?f64 {
-        const v = lookupValue(pairs, key) orelse return null;
-        return switch (v) {
+    fn applySamplerArg(cfg: *Config, v: devnw_yaml.Value) error{InvalidConfig}!void {
+        cfg.traces.sampler_arg = switch (v) {
+            .null => return,
             .float => |n| n,
             .int => |n| @floatFromInt(n),
-            else => null,
+            .str => |s| try parseYamlRatio(s),
+            else => return error.InvalidConfig,
         };
     }
 

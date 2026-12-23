@@ -174,6 +174,8 @@ pub const PeriodicMetricReader = struct {
     shutdown_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     state: ReaderState = .idle,
     thread: ?std.Thread = null,
+    /// Stack of the reader's thread, which collects and exports.
+    stack_size: usize = std.Thread.SpawnConfig.default_stack_size,
 
     /// QN-NEW-5: export-failure surfacing. `collectAndExport` records the
     /// last export error here and bumps `failed_exports` instead of
@@ -215,10 +217,10 @@ pub const PeriodicMetricReader = struct {
         defer self.mu.unlock();
         if (self.state == .running) return;
         if (self.state == .stopped) return error.ReaderShutDown;
-        self.state = .running;
         // Spawned under the lock: a `forceFlush` that saw `.running` without
         // the thread would export inline, next to the worker's own export.
-        self.thread = try std.Thread.spawn(.{}, timerLoop, .{self});
+        self.thread = try std.Thread.spawn(.{ .stack_size = self.stack_size }, timerLoop, .{self});
+        self.state = .running;
     }
 
     /// Synchronously trigger a collect+export and wait for it to

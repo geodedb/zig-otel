@@ -148,8 +148,8 @@ OTEL_TRACES_EXPORTER            otlp|console|memory|none
 OTEL_METRICS_EXPORTER           otlp|console|prometheus|none
 OTEL_LOGS_EXPORTER              otlp|console|none
 OTEL_EXPORTER_OTLP_ENDPOINT     http(s)://host:port (default http://localhost:4318)
-OTEL_EXPORTER_OTLP_PROTOCOL     http/protobuf|http/json|grpc
-OTEL_EXPORTER_OTLP_TIMEOUT      parsed, not enforced by the built-in transports
+OTEL_EXPORTER_OTLP_PROTOCOL     http/protobuf|http/json (grpc: warns, sends http/protobuf)
+OTEL_EXPORTER_OTLP_TIMEOUT      milliseconds per export (default 10000)
 OTEL_EXPORTER_OTLP_HEADERS      key=val,key=val (passed verbatim)
 OTEL_SERVICE_NAME               service.name resource attribute
 OTEL_RESOURCE_ATTRIBUTES        comma-separated k=v list, percent-encoded
@@ -167,6 +167,10 @@ settings; the `Config` may be freed afterwards. Some points to know:
   The reader runs on its own thread, so the allocator must be thread-safe.
 - OTLP over HTTP needs a build with `-Dotel_use_devnw_tls=true`. OTLP/gRPC
   exporters built from configuration do not send. Both cases log a warning.
+- `resolve` cannot tell a value in code that equals its default from one left
+  out, and then keeps the environment's. List such fields in `explicit`:
+  `resolve(allocator, .{ .explicit = &.{ .sampler, .traces_exporter } })`
+  always records and prints to stdout.
 - Propagators are not installed by the providers. Build them with
   `otel.sdk.config.propagatorBundleFromConfig`.
 

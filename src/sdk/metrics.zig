@@ -227,11 +227,13 @@ pub const MeterProvider = struct {
         if (config.resource) |r| {
             resource_ptr = r;
         } else {
-            const owned = try allocator.create(Resource);
-            owned.* = try @import("resource.zig").defaultResource(allocator);
-            resource_ptr = owned;
+            resource_ptr = try resource_mod.createDefault(allocator);
             owns = true;
         }
+        errdefer if (owns) {
+            resource_ptr.deinit();
+            allocator.destroy(resource_ptr);
+        };
         var self: MeterProvider = .{
             .allocator = allocator,
             .config = config,
@@ -307,7 +309,7 @@ pub const MeterProvider = struct {
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Config) !MeterProvider {
         var owned = try exporter_factory.metricExporterFromConfig(allocator, cfg);
         errdefer if (owned) |*o| o.deinit();
-        const resource = try resource_mod.createFromSettings(allocator, cfg.service_name, cfg.resource_attributes);
+        const resource = try resource_mod.createFromSettings(allocator, cfg.service_name, cfg.resource_attributes, cfg.resourceAttributesEncoding());
         errdefer {
             resource.deinit();
             allocator.destroy(resource);

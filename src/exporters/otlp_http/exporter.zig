@@ -20,6 +20,7 @@ const config_mod = @import("../../sdk/config.zig");
 const id_mod = @import("../../internal/id.zig");
 
 const transport_mod = @import("transport.zig");
+const deadline_mod = @import("deadline.zig");
 const compression_mod = @import("compression.zig");
 const spans_mod = @import("spans.zig");
 const metrics_mod = @import("metrics.zig");
@@ -45,6 +46,11 @@ pub const OtlpHttpExporter = struct {
     /// returns `error.UnsupportedTransport`. Callers that swap in a
     /// custom transport (the test suite does) do not need to set this —
     /// the function pointer is dispatched directly.
+    ///
+    /// `config.timeout_ms` limits each export including its retries. For
+    /// that the request runs on a thread and the `Io` of the SDK, and a
+    /// value here only enables sending. Single-threaded builds use this `Io`
+    /// and have no time limit.
     io: ?std.Io = null,
     // fips-exempt: non-security — exporter-local ID/jitter PRNG; not a secret.
     prng: std.Random.DefaultPrng,
@@ -141,9 +147,18 @@ pub const OtlpHttpExporter = struct {
         content_type: []const u8,
         body: []const u8,
     ) anyerror!exp.SpanExportResult {
+        // Zero cannot mean "no limit": the caller could then block for ever.
+        const defaults: OtlpConfig = .{};
+        const timeout_ms = if (self.config.timeout_ms == 0) defaults.timeout_ms else self.config.timeout_ms;
+        const deadline = deadline_mod.after(timeout_ms);
         var retry: exp.RetryState = .{};
+        // Do not sleep longer between attempts than the export may take. A
+        // custom transport gets `timeout_ms` and handles it itself.
+        if (self.transport == .stdlib_io) {
+            retry.policy.max_elapsed_ms = @min(retry.policy.max_elapsed_ms, timeout_ms);
+        }
         while (true) {
-            const result = self.dispatchTransport(arena_alloc, path, content_type, body) catch |err| {
+            const result = self.dispatchTransport(arena_alloc, deadline, path, content_type, body) catch |err| {
                 // Tagged-union dispatch reports network-style failures the
                 // same way the legacy fn-pointer dispatch did: the
                 // classifier filter decides which become retries vs.
@@ -180,6 +195,7 @@ pub const OtlpHttpExporter = struct {
     fn dispatchTransport(
         self: *OtlpHttpExporter,
         arena_alloc: std.mem.Allocator,
+        deadline: std.Io.Timeout,
         path: []const u8,
         content_type: []const u8,
         body: []const u8,
@@ -195,6 +211,7 @@ pub const OtlpHttpExporter = struct {
             .stdlib_io => transport_mod.httpTransportImpl(
                 arena_alloc,
                 self.io,
+                deadline,
                 self.config.endpoint,
                 wire_headers,
                 path,

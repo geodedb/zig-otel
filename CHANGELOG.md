@@ -18,14 +18,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `parentbased_traceidratio`, `Config.propagator_list`,
   `Config.effectiveMetricReader`, `MetricProviderConfig.exporter_configured`
   and `sdk.resource.fromSettings` (ENG-8138).
+- `Config.explicit` lists settings in code that win over the environment and
+  YAML although they equal their default (ENG-8138).
 
 ### Changed
 
 These settings used to be parsed and then ignored. Programs that set them,
 and build their providers with `initFromConfig`, will see a difference
-(ENG-8138). Programs that configure nothing export what they did before,
-except that a service name set in `Config` now appears in the resource.
+(ENG-8138). Programs that configure nothing export what they did before, with
+one more resource attribute, `service.name`.
 
+- The resource of every provider has a `service.name`. Without a configured
+  name it is `unknown_service`, as the specification requires. This includes
+  `sdk.resource.defaultResource` and providers built with `init`.
 - The configured sampler and its argument decide which spans are exported.
   Before, every span was.
 - The service name and resource attributes are part of the resource of
@@ -38,11 +43,23 @@ except that a service name set in `Config` now appears in the resource.
   `config.default_exporter` should remove it to avoid exporting twice.
 - `OTEL_*_EXPORTER=otlp` sends over HTTP in builds with
   `-Dotel_use_devnw_tls=true`. Before, exporters built from configuration
-  refused to send in every build. Exports are synchronous and have no
-  timeout, so an unresponsive collector can delay a flush or `deinit`.
-- All fields of the `Config` passed to `resolve` override the environment and
-  YAML, including the metric and log endpoints, protocol, headers, timeouts,
-  batch settings, propagator and log level.
+  refused to send in every build. Exports are synchronous, so an unresponsive
+  collector can delay a log record, flush or `deinit` by up to
+  `OTEL_EXPORTER_OTLP_TIMEOUT` (default 10 seconds) per export.
+- OTLP/HTTP exports end after `OtlpConfig.timeout_ms`, also for exporters set
+  up in code. The request runs on its own thread and on the SDK's `Io`;
+  `OtlpHttpExporter.io` only enables sending. Single-threaded builds have no
+  time limit, and exporters built from configuration do not send there.
+- Every field of the `Config` passed to `resolve` that differs from its
+  default overrides the environment and YAML. Before, the metric and log
+  endpoints, protocol, headers, timeouts, batch settings, propagator and log
+  level were left out.
+- Resource attributes from code are merged by key into those of the
+  environment, instead of replacing them, and are not percent-decoded.
+- `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` with an `otlp` exporter logs a warning
+  that `http/protobuf` is sent.
+- A `sampler_arg` in YAML that is not a number fails with
+  `error.InvalidConfig`; quoted numbers are accepted.
 - An invalid `OTEL_TRACES_SAMPLER_ARG` is reported and ignored, as the
   specification requires, instead of failing `resolve`.
 - `parentbased_always_off` and `parentbased_traceidratio` are no longer
@@ -53,6 +70,8 @@ except that a service name set in `Config` now appears in the resource.
 - Exporters built by `sdk.exporter_factory` copy the endpoint and headers.
   Freeing the `Config` before the provider was a use after free (ENG-8138).
 - `OTEL_BSP_MAX_EXPORT_BATCH_SIZE=0` no longer hangs `forceFlush` (ENG-8138).
+- Building a provider no longer leaks when an allocation fails (ENG-8138).
+- `PeriodicMetricReader.start` can be repeated after it failed (ENG-8138).
 - Creating metric instruments while another thread collects is safe
   (ENG-8138).
 - A propagator list in `OTEL_PROPAGATORS` is kept in `Config`; without the

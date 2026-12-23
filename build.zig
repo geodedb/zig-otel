@@ -339,6 +339,7 @@ pub fn build(b: *std.Build) void {
         const t = b.addTest(.{ .root_module = m });
         if (tsan) t.root_module.sanitize_thread = true;
         const run = b.addRunArtifact(t);
+        clearOtelVariables(b, run);
         run.setEnvironmentVariable("OTEL_SERVICE_NAME", "eng-8119-service");
         run.setEnvironmentVariable("OTEL_RESOURCE_ATTRIBUTES", "service.name=ignored,deployment.environment=test");
         run.setEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT", "http://env-collector.example.com:4318");
@@ -348,6 +349,28 @@ pub fn build(b: *std.Build) void {
         }
         unit_step.dependOn(&run.step);
         check_step.dependOn(&t.step);
+    }
+
+    // ENG-8119: a root module that replaces std's Io, see the file header.
+    {
+        const exe = b.addExecutable(.{
+            .name = "environment-custom-io",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/environment_custom_io.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "otel", .module = otel_module },
+                },
+            }),
+        });
+        if (tsan) exe.root_module.sanitize_thread = true;
+        const run = b.addRunArtifact(exe);
+        clearOtelVariables(b, run);
+        run.setEnvironmentVariable("OTEL_SERVICE_NAME", "eng-8119-service");
+        run.expectExitCode(0);
+        unit_step.dependOn(&run.step);
+        check_step.dependOn(&exe.step);
     }
 
     // gRPC loopback test — the test source compiles regardless of the
@@ -680,4 +703,13 @@ pub fn build(b: *std.Build) void {
     if (tsan) loopback_test.root_module.sanitize_thread = true;
     const loopback_test_step = b.step("bench-loopback-test", "Run loopback HTTP discard server tests");
     loopback_test_step.dependOn(&b.addRunArtifact(loopback_test).step);
+}
+
+/// Keep the OTEL_* variables of whoever runs the build out of a test that
+/// reads the process environment.
+fn clearOtelVariables(b: *std.Build, run: *std.Build.Step.Run) void {
+    const inherited = b.allocator.dupe([]const u8, run.getEnvMap().keys()) catch @panic("OOM");
+    for (inherited) |name| {
+        if (std.mem.startsWith(u8, name, "OTEL_")) run.removeEnvironmentVariable(b.dupe(name));
+    }
 }

@@ -14,10 +14,11 @@
 //!   - otel.sdk.trace.TracerProvider.initFromConfig(alloc, *const Config) !TP
 //!   - otel.sdk.metrics.MeterProvider.initFromConfig(alloc, *const Config) !MP
 //!   - otel.sdk.logs.LoggerProvider.initFromConfig(alloc, *const Config) !LP
-//! `initFromConfig` consults `cfg.traces.sampler` / `cfg.traces.exporter` /
-//! `cfg.metrics.exporter` / `cfg.logs.exporter` to wire sampler + exporter
-//! per the OTEL_* env precedence rules. Override defaults by passing a
-//! pre-populated `Config` as the second arg of `resolve`.
+//! `resolve` layers defaults, environment, YAML (OTEL_CONFIG_FILE) and the
+//! `Config` passed as its second argument; later layers win.
+//! `initFromConfig` builds the exporters and the span batch settings from the
+//! result. It does not yet apply the sampler, service name and resource
+//! attributes (ENG-8138).
 
 const std = @import("std");
 const otel = @import("otel");
@@ -52,7 +53,7 @@ pub const Otel = struct {
         allocator: std.mem.Allocator,
         service_name_default: []const u8,
     ) !@This() {
-        // service.name precedence: OTEL_SERVICE_NAME env > YAML > caller
+        // service.name precedence: YAML > OTEL_SERVICE_NAME env > caller
         // default. `resolve` already applies env + YAML; we layer the
         // caller default underneath ONLY when env+YAML produced nothing.
         var cfg = try otel.sdk.config.resolve(allocator, null);

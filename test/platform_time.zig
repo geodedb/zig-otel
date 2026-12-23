@@ -69,6 +69,20 @@ test "seeds and generated IDs differ within a process" {
     try std.testing.expect(!std.mem.eql(u8, &a.bytes, &b.bytes));
 }
 
+test "seeds come from the system random source, not the fallback" {
+    // Only this check notices a source that always fails: the fallback also
+    // gives distinct IDs.
+    const before = id.seedReads();
+    _ = id.csprngU64();
+    const after = id.seedReads();
+    try std.testing.expectEqual(before.system + 1, after.system);
+    try std.testing.expectEqual(before.fallback, after.fallback);
+
+    _ = id.Random.initFromCsprng();
+    try std.testing.expect(id.seedReads().system > after.system);
+    try std.testing.expectEqual(before.fallback, id.seedReads().fallback);
+}
+
 test "random bytes fill buffers of any length" {
     id.fillCsprngBytesPub(&.{});
     var large: [1031]u8 = @splat(0);

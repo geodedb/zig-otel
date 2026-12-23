@@ -233,7 +233,7 @@ const SplitCounter = struct {
 /// and calls but can be guessed. That is acceptable for correlation IDs and
 /// jitter, not for secrets.
 ///
-/// Systems without a source in `fillRandom` (such as freestanding and UEFI)
+/// Systems without a source in `fillFromSystem` (such as freestanding and UEFI)
 /// always use the fallback, without a warning. Where they also lack a clock
 /// and process IDs, the seed can repeat between runs: programs for them must
 /// pass their own `IdGenerator`.
@@ -259,6 +259,14 @@ pub fn fillCsprngBytesPub(buf: []u8) void {
 
 const EntropyError = error{EntropyUnavailable};
 
+var system_reads: std.atomic.Value(usize) = .init(0);
+
+/// How often this process read the system random source and how often it had
+/// to use the fallback. For tests and diagnosis.
+pub fn seedReads() struct { system: usize, fallback: usize } {
+    return .{ .system = system_reads.load(.monotonic), .fallback = fallback_calls.load(.monotonic) };
+}
+
 const has_random_source = switch (builtin.os.tag) {
     .linux, .windows, .wasi => true,
     else => has_arc4random,
@@ -282,6 +290,11 @@ const has_arc4random = switch (builtin.os.tag) {
 
 fn fillRandom(buf: []u8) EntropyError!void {
     if (buf.len == 0) return;
+    try fillFromSystem(buf);
+    _ = system_reads.fetchAdd(1, .monotonic);
+}
+
+fn fillFromSystem(buf: []u8) EntropyError!void {
     if (has_arc4random) return std.c.arc4random_buf(buf.ptr, buf.len);
     switch (builtin.os.tag) {
         .linux => return fillRandomLinux(buf),
@@ -465,6 +478,15 @@ test "the 32-bit counter tolerates a late update of its high word" {
     try std.testing.expectEqual(@as(u64, half) + 5, middle.next());
     var wrapped: SplitCounter = .{ .low = .init(5), .halves = .init(1) };
     try std.testing.expectEqual((@as(u64, 1) << 32) + 5, wrapped.next());
+}
+
+test "a seed consists of the bytes the source gave" {
+    const fixed = struct {
+        fn fill(buf: []u8) EntropyError!void {
+            for (buf, 1..) |*byte, i| byte.* = @intCast(i);
+        }
+    };
+    try std.testing.expectEqual(@as(u64, 0x0807060504030201), seedFrom(fixed.fill));
 }
 
 test "a failing random source gives distinct seeds, not a constant" {

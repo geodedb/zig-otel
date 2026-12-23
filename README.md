@@ -250,9 +250,10 @@ currently skipped pending an upstream HTTP/2 framing fix).
   been tested only under Wine, not in CI; the host detector omits `host.name`
   there. Systems without an operating system clock or random source
   (freestanding, UEFI) need their own `Clock` and `IdGenerator`.
-- Static library: on Windows, programs that link `otel.lib` without the Zig
-  build system must also link `bcrypt` (`-lbcrypt`, or `bcrypt.lib` with
-  MSVC). Zig programs that import the module get it automatically.
+- Static libraries on Windows: a C program that links a Zig static library
+  built with this package must also link `bcrypt` (`-lbcrypt`, or
+  `bcrypt.lib` with MSVC). Where Zig links the program or DLL, it adds
+  `bcrypt` itself.
 - Tests: hermetic — no network access, no environment dependence outside
   the explicit `OTEL_*` cases under test.
 

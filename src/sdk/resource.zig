@@ -11,6 +11,9 @@ const attrs = @import("../internal/attributes.zig");
 const semconv = @import("../generated/semconv.zig");
 const build_options = @import("build_options");
 const environ_mod = @import("../internal/environ.zig");
+const percent = @import("../propagation/percent.zig");
+
+const log = std.log.scoped(.otel);
 
 const EnvMap = std.process.Environ.Map;
 
@@ -61,6 +64,27 @@ pub fn defaultResource(allocator: std.mem.Allocator) !Resource {
     return r;
 }
 
+/// The SDK defaults plus the attributes and service name from a resolved
+/// `Config`, in the format of `OTEL_RESOURCE_ATTRIBUTES` and
+/// `OTEL_SERVICE_NAME`. A non-empty `service_name` wins over a
+/// `service.name` in `attributes`. The result owns copies of both.
+pub fn fromSettings(allocator: std.mem.Allocator, service_name: []const u8, attributes: []const u8) !Resource {
+    var r = try defaultResource(allocator);
+    errdefer r.deinit();
+    try parseResourceAttributes(&r, attributes);
+    if (service_name.len > 0) try r.attributes.putString(semconv.service_name, service_name);
+    return r;
+}
+
+/// `fromSettings` on the heap, for a provider that is moved after it is
+/// built. Release with `deinit` and `allocator.destroy`.
+pub fn createFromSettings(allocator: std.mem.Allocator, service_name: []const u8, attributes: []const u8) !*Resource {
+    const r = try allocator.create(Resource);
+    errdefer allocator.destroy(r);
+    r.* = try fromSettings(allocator, service_name, attributes);
+    return r;
+}
+
 /// Reads `service.name` from `OTEL_SERVICE_NAME` and the resource attrs
 /// list from `OTEL_RESOURCE_ATTRIBUTES`. Missing vars produce an empty
 /// resource. Reads the live process environment; where that is not
@@ -97,16 +121,42 @@ fn resourceFromEnvMap(allocator: std.mem.Allocator, env_map: *const EnvMap) !Res
     return r;
 }
 
+/// Keys and values are percent-decoded. As the specification asks, a
+/// decoding error discards the whole list, not just the broken pair.
 fn parseResourceAttributes(r: *Resource, raw: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(r.attributes.arena.child_allocator);
+    defer arena.deinit();
+    const pairs = decodePairs(arena.allocator(), raw) catch |err| switch (err) {
+        error.InvalidPercentEncoding => {
+            log.warn("ignoring the configured resource attributes: invalid percent-encoding", .{});
+            return;
+        },
+        error.OutOfMemory => |e| return e,
+    };
+    for (pairs) |pair| try r.attributes.putString(pair.key, pair.value);
+}
+
+const Pair = struct { key: []const u8, value: []const u8 };
+
+fn decodePairs(arena: std.mem.Allocator, raw: []const u8) ![]const Pair {
+    var pairs: std.ArrayList(Pair) = .empty;
     var iter = std.mem.splitScalar(u8, raw, ',');
     while (iter.next()) |pair_raw| {
         const pair = std.mem.trim(u8, pair_raw, " \t");
         if (pair.len == 0) continue;
         const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-        const key = std.mem.trim(u8, pair[0..eq], " \t");
-        const value = std.mem.trim(u8, pair[eq + 1 ..], " \t");
-        try r.attributes.putString(key, value);
+        try pairs.append(arena, .{
+            .key = try decodeTrimmed(arena, pair[0..eq]),
+            .value = try decodeTrimmed(arena, pair[eq + 1 ..]),
+        });
     }
+    return pairs.items;
+}
+
+fn decodeTrimmed(arena: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try percent.percentDecode(arena, &out, std.mem.trim(u8, raw, " \t"));
+    return out.items;
 }
 
 pub fn processDetector() Detector {

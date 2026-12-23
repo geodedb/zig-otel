@@ -8,7 +8,8 @@ const std = @import("std");
 const logs_api = @import("../api/logs.zig");
 const trace_api = @import("../api/trace.zig");
 const ctx_mod = @import("../api/context.zig");
-const Resource = @import("resource.zig").Resource;
+const resource_mod = @import("resource.zig");
+const Resource = resource_mod.Resource;
 const exp = @import("export.zig");
 const config_mod = @import("config.zig");
 const exporter_factory = @import("exporter_factory.zig");
@@ -142,17 +143,29 @@ pub const LoggerProvider = struct {
     /// processors and emits become a runtime no-op (matches the
     /// behaviour of leaving `default_exporter = null` on a manual
     /// `init` call).
+    ///
+    /// The resource comes from `cfg.service_name` and
+    /// `cfg.resource_attributes` on top of the SDK defaults. Records are
+    /// exported one by one; there is no batch processor, so `OTEL_BLRP_*`
+    /// is not supported. `cfg` may be freed before the provider.
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Config) !LoggerProvider {
         var owned = try exporter_factory.logExporterFromConfig(allocator, cfg);
         errdefer if (owned) |*o| o.deinit();
+        const resource = try resource_mod.createFromSettings(allocator, cfg.service_name, cfg.resource_attributes);
+        errdefer {
+            resource.deinit();
+            allocator.destroy(resource);
+        }
 
         const logs_cfg: LogsConfig = .{
+            .resource = resource,
             .default_exporter = if (owned) |o| o.exporter else null,
             .disabled = cfg.disabled,
         };
         var self = try init(allocator, logs_cfg);
         self.owned_exporter = owned;
         owned = null;
+        self.owns_resource = true;
         return self;
     }
 

@@ -199,21 +199,25 @@ pub const PeriodicMetricReader = struct {
         };
     }
 
+    /// Point the reader at the provider's current address. Has no effect
+    /// once the reader was started or shut down.
+    pub fn attach(self: *PeriodicMetricReader, provider: *sdk_metrics.MeterProvider) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.state == .idle) self.provider = provider;
+    }
+
     /// Spawn the timer thread. Idempotent — calling on an already-running
     /// reader is a no-op so callers can plumb start() through builders
     /// without extra bookkeeping.
     pub fn start(self: *PeriodicMetricReader) !void {
         self.mu.lock();
-        if (self.state == .running) {
-            self.mu.unlock();
-            return;
-        }
-        if (self.state == .stopped) {
-            self.mu.unlock();
-            return error.ReaderShutDown;
-        }
+        defer self.mu.unlock();
+        if (self.state == .running) return;
+        if (self.state == .stopped) return error.ReaderShutDown;
         self.state = .running;
-        self.mu.unlock();
+        // Spawned under the lock: a `forceFlush` that saw `.running` without
+        // the thread would export inline, next to the worker's own export.
         self.thread = try std.Thread.spawn(.{}, timerLoop, .{self});
     }
 
@@ -297,7 +301,7 @@ pub const PeriodicMetricReader = struct {
     }
 
     fn timerLoop(self: *PeriodicMetricReader) void {
-        const interval_ns: u64 = self.interval_ms * std.time.ns_per_ms;
+        const interval_ns: u64 = self.interval_ms *| std.time.ns_per_ms;
         while (true) {
             self.mu.lock();
             if (self.shutdown_requested.load(.acquire)) {
@@ -332,10 +336,9 @@ pub const PeriodicMetricReader = struct {
     }
 
     /// Drive `MeterProvider.collect()` and pipe the snapshot through
-    /// the exporter. Honors `export_timeout_ms` via the exporter's own
-    /// `forceFlush` deadline knob (the OTLP exporters propagate the
-    /// timeout into the underlying HTTP/gRPC client; the in-memory
-    /// recorder is synchronous and the timeout is a no-op for it).
+    /// the exporter. `export_timeout_ms` is passed to the exporter's
+    /// `forceFlush`; the built-in exporters export synchronously and do not
+    /// enforce it.
     fn collectAndExport(self: *PeriodicMetricReader) !void {
         const snap = sdk_metrics.collect(self.provider, self.allocator) catch |err| {
             // collect() can OOM; surface the error to forceFlush

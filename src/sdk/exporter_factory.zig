@@ -40,6 +40,10 @@ const otlp_http_mod = @import("../exporters/otlp_http.zig");
 const otlp_grpc_mod = @import("../exporters/otlp_grpc.zig");
 const stdout_mod = @import("../exporters/stdout_json.zig");
 const in_memory_mod = @import("../exporters/in_memory.zig");
+const build_options = @import("build_options");
+const sync = @import("../internal/sync.zig");
+
+const log = std.log.scoped(.otel);
 
 pub const ExporterKind = config_mod.ExporterKind;
 pub const Protocol = config_mod.Protocol;
@@ -222,28 +226,89 @@ fn normalizeForGrpc(otlp: OtlpConfig) OtlpConfig {
     return out;
 }
 
+// ---- OTLP ownership -----------------------------------------------------
+
+const OwnedOtlpHttp = OwnedOtlp(
+    otlp_http_mod.OtlpHttpExporter,
+    if (build_options.use_devnw_tls) null else "OTLP/HTTP is configured, but this build cannot send: build with -Dotel_use_devnw_tls=true",
+);
+
+// Not connected on purpose. The gRPC client has never completed a call
+// against the in-process test server (test/grpc_loopback.zig), and a stuck
+// call would block the application in `forceFlush` or `deinit`.
+const OwnedOtlpGrpc = OwnedOtlp(
+    otlp_grpc_mod.OtlpGrpcExporter,
+    "OTLP/gRPC exporters built from configuration do not send; use the otlp (HTTP) exporter or set up OtlpGrpcExporter in code",
+);
+
+/// Heap box around an OTLP exporter and the strings it borrows. The
+/// exporters keep slices of their `OtlpConfig`, and the `Config` those came
+/// from may be freed while the provider still exports. `cannot_send` is the
+/// warning for a transport that is not available, or null when it is.
+fn OwnedOtlp(comptime Exporter: type, comptime cannot_send: ?[]const u8) type {
+    return struct {
+        exporter: Exporter,
+        endpoint: []const u8,
+        headers: ?[]const u8,
+
+        const Self = @This();
+
+        /// Returns the exporter inside the box; pass it to `destroy`.
+        fn create(allocator: std.mem.Allocator, otlp: OtlpConfig) !*Exporter {
+            const endpoint = try allocator.dupe(u8, otlp.endpoint);
+            errdefer allocator.free(endpoint);
+            const headers: ?[]const u8 = if (otlp.headers) |h| try allocator.dupe(u8, h) else null;
+            errdefer if (headers) |h| allocator.free(h);
+
+            const self = try allocator.create(Self);
+            errdefer allocator.destroy(self);
+            var owned = otlp;
+            owned.endpoint = endpoint;
+            owned.headers = headers;
+            self.* = .{
+                .exporter = try Exporter.init(allocator, owned),
+                .endpoint = endpoint,
+                .headers = headers,
+            };
+            if (cannot_send) |reason| {
+                log.warn(reason, .{});
+            } else {
+                // The real transport refuses to send without an `Io`, and a
+                // Config has no way to name one.
+                self.exporter.io = sync.io();
+            }
+            return &self.exporter;
+        }
+
+        fn destroy(allocator: std.mem.Allocator, state: ?*anyopaque) void {
+            const exporter: *Exporter = @ptrCast(@alignCast(state orelse return));
+            const self: *Self = @fieldParentPtr("exporter", exporter);
+            self.exporter.deinit();
+            allocator.free(self.endpoint);
+            if (self.headers) |h| allocator.free(h);
+            allocator.destroy(self);
+        }
+    };
+}
+
 // ---- Span constructors -----------------------------------------------
 
 fn buildSpanOtlpHttp(allocator: std.mem.Allocator, otlp: OtlpConfig) !OwnedSpanExporter {
-    const ptr = try allocator.create(otlp_http_mod.OtlpHttpExporter);
-    errdefer allocator.destroy(ptr);
-    ptr.* = try otlp_http_mod.OtlpHttpExporter.init(allocator, otlp);
+    const ptr = try OwnedOtlpHttp.create(allocator, otlp);
     return .{
         .exporter = ptr.spanExporter(),
         .state = ptr,
-        .deinit_fn = deinitOtlpHttp,
+        .deinit_fn = OwnedOtlpHttp.destroy,
         .allocator = allocator,
     };
 }
 
 fn buildSpanOtlpGrpc(allocator: std.mem.Allocator, otlp: OtlpConfig) !OwnedSpanExporter {
-    const ptr = try allocator.create(otlp_grpc_mod.OtlpGrpcExporter);
-    errdefer allocator.destroy(ptr);
-    ptr.* = try otlp_grpc_mod.OtlpGrpcExporter.init(allocator, otlp);
+    const ptr = try OwnedOtlpGrpc.create(allocator, otlp);
     return .{
         .exporter = ptr.spanExporter(),
         .state = ptr,
-        .deinit_fn = deinitOtlpGrpc,
+        .deinit_fn = OwnedOtlpGrpc.destroy,
         .allocator = allocator,
     };
 }
@@ -275,25 +340,21 @@ fn buildSpanInMemory(allocator: std.mem.Allocator) !OwnedSpanExporter {
 // ---- Metric constructors ---------------------------------------------
 
 fn buildMetricOtlpHttp(allocator: std.mem.Allocator, otlp: OtlpConfig) !OwnedMetricExporter {
-    const ptr = try allocator.create(otlp_http_mod.OtlpHttpExporter);
-    errdefer allocator.destroy(ptr);
-    ptr.* = try otlp_http_mod.OtlpHttpExporter.init(allocator, otlp);
+    const ptr = try OwnedOtlpHttp.create(allocator, otlp);
     return .{
         .exporter = ptr.metricExporter(),
         .state = ptr,
-        .deinit_fn = deinitOtlpHttp,
+        .deinit_fn = OwnedOtlpHttp.destroy,
         .allocator = allocator,
     };
 }
 
 fn buildMetricOtlpGrpc(allocator: std.mem.Allocator, otlp: OtlpConfig) !OwnedMetricExporter {
-    const ptr = try allocator.create(otlp_grpc_mod.OtlpGrpcExporter);
-    errdefer allocator.destroy(ptr);
-    ptr.* = try otlp_grpc_mod.OtlpGrpcExporter.init(allocator, otlp);
+    const ptr = try OwnedOtlpGrpc.create(allocator, otlp);
     return .{
         .exporter = ptr.metricExporter(),
         .state = ptr,
-        .deinit_fn = deinitOtlpGrpc,
+        .deinit_fn = OwnedOtlpGrpc.destroy,
         .allocator = allocator,
     };
 }
@@ -325,25 +386,21 @@ fn buildMetricInMemory(allocator: std.mem.Allocator) !OwnedMetricExporter {
 // ---- Log constructors ------------------------------------------------
 
 fn buildLogOtlpHttp(allocator: std.mem.Allocator, otlp: OtlpConfig) !OwnedLogExporter {
-    const ptr = try allocator.create(otlp_http_mod.OtlpHttpExporter);
-    errdefer allocator.destroy(ptr);
-    ptr.* = try otlp_http_mod.OtlpHttpExporter.init(allocator, otlp);
+    const ptr = try OwnedOtlpHttp.create(allocator, otlp);
     return .{
         .exporter = ptr.logExporter(),
         .state = ptr,
-        .deinit_fn = deinitOtlpHttp,
+        .deinit_fn = OwnedOtlpHttp.destroy,
         .allocator = allocator,
     };
 }
 
 fn buildLogOtlpGrpc(allocator: std.mem.Allocator, otlp: OtlpConfig) !OwnedLogExporter {
-    const ptr = try allocator.create(otlp_grpc_mod.OtlpGrpcExporter);
-    errdefer allocator.destroy(ptr);
-    ptr.* = try otlp_grpc_mod.OtlpGrpcExporter.init(allocator, otlp);
+    const ptr = try OwnedOtlpGrpc.create(allocator, otlp);
     return .{
         .exporter = ptr.logExporter(),
         .state = ptr,
-        .deinit_fn = deinitOtlpGrpc,
+        .deinit_fn = OwnedOtlpGrpc.destroy,
         .allocator = allocator,
     };
 }
@@ -373,22 +430,6 @@ fn buildLogInMemory(allocator: std.mem.Allocator) !OwnedLogExporter {
 }
 
 // ---- Deinit helpers --------------------------------------------------
-
-fn deinitOtlpHttp(allocator: std.mem.Allocator, state: ?*anyopaque) void {
-    if (state) |s| {
-        const ptr: *otlp_http_mod.OtlpHttpExporter = @ptrCast(@alignCast(s));
-        ptr.deinit();
-        allocator.destroy(ptr);
-    }
-}
-
-fn deinitOtlpGrpc(allocator: std.mem.Allocator, state: ?*anyopaque) void {
-    if (state) |s| {
-        const ptr: *otlp_grpc_mod.OtlpGrpcExporter = @ptrCast(@alignCast(s));
-        ptr.deinit();
-        allocator.destroy(ptr);
-    }
-}
 
 fn deinitStdout(allocator: std.mem.Allocator, state: ?*anyopaque) void {
     if (state) |s| {

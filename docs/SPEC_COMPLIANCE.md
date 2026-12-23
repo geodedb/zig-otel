@@ -79,6 +79,41 @@ optional sections are listed under "Limitations" with a short rationale.
 | Precedence: code &gt; YAML &gt; env &gt; defaults       | `src/sdk/config.zig: resolve`     | covered by env + code-overrides test |
 | Validation fails closed                                 | `src/sdk/config.zig: validate`    | `test/config.zig: validate rejects empty endpoint` |
 
+### Configuration settings and their effect
+
+What `initFromConfig` does with each resolved setting. Tests are in
+`test/config_applied.zig` unless noted.
+
+| Setting | `Config` field | Effect |
+|---------|----------------|--------|
+| `OTEL_SDK_DISABLED` | `disabled` | All three providers hand out no-op handles |
+| `OTEL_LOG_LEVEL` | `log_level` | **None.** The SDK has no diagnostics logger; its warnings use `std.log`, scope `otel` |
+| `OTEL_TRACES_SAMPLER` | `traces.sampler` | All standard samplers except `jaeger_remote` and `xray`. Default `always_on`, where the specification says `parentbased_always_on`. Unknown names are reported and ignored |
+| `OTEL_TRACES_SAMPLER_ARG` | `traces.sampler_arg` | Ratio of the two ratio samplers. An invalid value is reported and treated as not set; an invalid value in YAML or code fails with `error.InvalidConfig` |
+| `OTEL_SERVICE_NAME` | `service_name` | `service.name` in the resource of all signals |
+| `OTEL_RESOURCE_ATTRIBUTES` | `resource_attributes` | Resource of all signals, percent-decoded; discarded as a whole when malformed |
+| `OTEL_PROPAGATORS` | `propagator`, `propagator_list` | Used by `propagatorBundleFromConfig`; providers install no propagator |
+| `OTEL_{TRACES,METRICS,LOGS}_EXPORTER` | `*.exporter` | Selects the exporter. Default `console`, where the specification says `otlp`; metrics are exported only when an exporter was chosen. `otlp` sends with `-Dotel_use_devnw_tls=true`; `otlp_grpc` built from configuration **does not send** |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` and per-signal endpoints | `*.otlp.endpoint` | Base URL; the signal path is always appended |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `*.otlp.protocol` | `http/protobuf` and `http/json`. The `http/json` body for **traces is not valid OTLP** and has no resource; use `http/protobuf` |
+| `OTEL_EXPORTER_OTLP_HEADERS` | `*.otlp.headers` | Sent with OTLP/HTTP |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `*.otlp.timeout_ms` | **Not enforced** by the built-in transports; passed to a custom HTTP transport |
+| (code only) | `*.otlp.compression` | gzip for OTLP/HTTP (`test/otlp_compression.zig`) |
+| `OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | `bsp` | Applied. Zero means the default; a batch larger than the queue is reduced to it |
+| `OTEL_BSP_SCHEDULE_DELAY` | `bsp.schedule_delay_ms` | Only with `-Dotel_use_devnw_pool=true`. Other builds export when a batch is full, on `forceFlush` and on `deinit` |
+| `OTEL_BSP_EXPORT_TIMEOUT` | `bsp.export_timeout_ms` | **Not enforced** |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `metric_reader.export_interval_ms` | Interval of the metric reader; YAML `meter_provider.interval` sets the same value |
+| `OTEL_METRIC_EXPORT_TIMEOUT` | `metric_reader.export_timeout_ms` | **Not enforced** by the built-in exporters |
+| `file_format` (YAML) | `file_format` | Must not be empty; otherwise informational |
+
+Not read at all: attribute, span, event, link and log record limits
+(`OTEL_ATTRIBUTE_*`, `OTEL_SPAN_*`, `OTEL_EVENT_*`, `OTEL_LINK_*`,
+`OTEL_LOGRECORD_*`; attribute sets are fixed at 128 entries), `OTEL_BLRP_*`
+(log records are exported one by one), `OTEL_METRICS_EXEMPLAR_FILTER`,
+`OTEL_EXPORTER_OTLP_COMPRESSION`, `OTEL_EXPORTER_OTLP_INSECURE`, client
+certificates, and the per-signal protocol, header, timeout and compression
+variables.
+
 ## OTLP Export
 
 | Requirement                                            | File                                 | Test |

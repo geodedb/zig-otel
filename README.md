@@ -139,21 +139,39 @@ See [`examples/basic.zig`](examples/basic.zig) and
 
 ```text
 OTEL_SDK_DISABLED               true|false (default false)
-OTEL_LOG_LEVEL                  trace|debug|info|warn|error
-OTEL_TRACES_SAMPLER             always_on|always_off|parentbased_*|traceidratio
-OTEL_TRACES_SAMPLER_ARG         0.0..1.0
+OTEL_LOG_LEVEL                  parsed, no effect (warnings use std.log, scope otel)
+OTEL_TRACES_SAMPLER             always_on|always_off|traceidratio|parentbased_always_on|
+                                parentbased_always_off|parentbased_traceidratio
+                                (default always_on)
+OTEL_TRACES_SAMPLER_ARG         0.0..1.0 for the two ratio samplers (default 1.0)
 OTEL_TRACES_EXPORTER            otlp|console|memory|none
 OTEL_METRICS_EXPORTER           otlp|console|prometheus|none
 OTEL_LOGS_EXPORTER              otlp|console|none
 OTEL_EXPORTER_OTLP_ENDPOINT     http(s)://host:port (default http://localhost:4318)
 OTEL_EXPORTER_OTLP_PROTOCOL     http/protobuf|http/json|grpc
-OTEL_EXPORTER_OTLP_TIMEOUT      milliseconds (default 10000)
+OTEL_EXPORTER_OTLP_TIMEOUT      parsed, not enforced by the built-in transports
 OTEL_EXPORTER_OTLP_HEADERS      key=val,key=val (passed verbatim)
 OTEL_SERVICE_NAME               service.name resource attribute
-OTEL_RESOURCE_ATTRIBUTES        comma-separated k=v list
-OTEL_PROPAGATORS                tracecontext|baggage|b3|jaeger|composite
+OTEL_RESOURCE_ATTRIBUTES        comma-separated k=v list, percent-encoded
+OTEL_PROPAGATORS                list of tracecontext|baggage|b3|b3multi|jaeger|none
+OTEL_BSP_*                      batch span processor sizes and delay
+OTEL_METRIC_EXPORT_INTERVAL     milliseconds (default 60000)
 OTEL_CONFIG_FILE                path to YAML declarative config
 ```
+
+`TracerProvider.initFromConfig` and its metric and log counterparts apply these
+settings; the `Config` may be freed afterwards. Some points to know:
+
+- Metrics are exported periodically once a metrics exporter is chosen, in the
+  environment, YAML or code. With no exporter configured nothing is exported.
+  The reader runs on its own thread, so the allocator must be thread-safe.
+- OTLP over HTTP needs a build with `-Dotel_use_devnw_tls=true`. OTLP/gRPC
+  exporters built from configuration do not send. Both cases log a warning.
+- Propagators are not installed by the providers. Build them with
+  `otel.sdk.config.propagatorBundleFromConfig`.
+
+[`docs/SPEC_COMPLIANCE.md`](docs/SPEC_COMPLIANCE.md#configuration-settings-and-their-effect)
+lists the effect of every setting and what is not supported.
 
 YAML schema (subset, see [`docs/SPEC_COMPLIANCE.md`](docs/SPEC_COMPLIANCE.md)):
 

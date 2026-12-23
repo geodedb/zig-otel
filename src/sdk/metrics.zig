@@ -11,11 +11,15 @@ const metrics_api = @import("../api/metrics.zig");
 const attrs_mod = @import("../internal/attributes.zig");
 const clock_mod = @import("../internal/clock.zig");
 const trace_api = @import("../api/trace.zig");
-const Resource = @import("resource.zig").Resource;
+const resource_mod = @import("resource.zig");
+const Resource = resource_mod.Resource;
 const exp = @import("export.zig");
 const config_mod = @import("config.zig");
 const exporter_factory = @import("exporter_factory.zig");
 const internal_sync = @import("../internal/sync.zig");
+const PeriodicMetricReader = @import("periodic_metric_reader.zig").PeriodicMetricReader;
+
+const log = std.log.scoped(.otel);
 
 /// DevNW metrics module — only resolved when the build flag is on. The
 /// in-repo aggregation pipeline owns the OpenTelemetry data-point shape;
@@ -49,12 +53,9 @@ pub const MetricsConfig = struct {
     clock: clock_mod.Clock = clock_mod.default,
     readers: []const MetricReader = &.{},
     backend: Backend = .in_repo,
-    /// Default metric exporter. Stored on the provider so callers wiring
-    /// a reader (PeriodicExportingMetricReader, #29 Stage G) can read
-    /// it back via `MeterProvider.default_exporter`. Without a reader
-    /// the exporter sits idle — symmetry with `TraceConfig` /
-    /// `LogsConfig` is preserved so `OTEL_METRICS_EXPORTER=otlp_http`
-    /// constructs an exporter even before the periodic reader lands.
+    /// Default metric exporter, for callers that attach a reader
+    /// themselves. `init` does not use it: without a reader it sits idle.
+    /// `initFromConfig` creates its own reader when one is configured.
     default_exporter: ?exp.MetricExporter = null,
     /// Runtime kill-switch. When `true`, `meter()` returns an API-layer
     /// noop Meter so every `counter`/`histogram`/`gauge` call collapses
@@ -204,6 +205,10 @@ pub const MeterProvider = struct {
     resource: *Resource,
     owns_resource: bool,
     instruments: std.ArrayList(*InstrumentBackend),
+    /// Guards `instruments`: a reader thread walks the list while the
+    /// application creates instruments. The instruments themselves stay at
+    /// fixed addresses until `deinit`.
+    instruments_mu: InstrumentMutex = .{},
     clock: clock_mod.Clock,
     devnw: DevnwRegistryHolder = .{},
     /// GAP-EXPORTER-FACTORY (#4): when the provider is built via
@@ -212,6 +217,9 @@ pub const MeterProvider = struct {
     /// manually-wired path so existing callers don't see a behaviour
     /// change.
     owned_exporter: ?exporter_factory.OwnedMetricExporter = null,
+    /// Created by `initFromConfig`. It needs the provider's final address,
+    /// so `meter()` starts it rather than `initFromConfig`.
+    owned_reader: ?*PeriodicMetricReader = null,
 
     pub fn init(allocator: std.mem.Allocator, config: MetricsConfig) !MeterProvider {
         var owns = false;
@@ -240,6 +248,14 @@ pub const MeterProvider = struct {
 
     pub fn deinit(self: *MeterProvider) void {
         for (self.config.readers) |r| r.shutdownFn(r.ctx);
+        // Joins the reader's thread and exports what is pending, so it has
+        // to happen while the instruments and the exporter are alive.
+        if (self.owned_reader) |r| {
+            r.attach(self);
+            r.deinit();
+            self.allocator.destroy(r);
+            self.owned_reader = null;
+        }
         // Deinit the DevNW registry BEFORE freeing instrument-owned
         // sanitized names — counters/gauges hold those slices by
         // reference, so dropping them while the registry is still alive
@@ -269,8 +285,19 @@ pub const MeterProvider = struct {
     /// GAP-EXPORTER-FACTORY (#4). Constructs the right exporter from
     /// `cfg.metrics.exporter` + `cfg.metrics.otlp` via the
     /// `exporter_factory` and stores it on `config.default_exporter`.
-    /// Until the periodic reader (#29 Stage G) lands the exporter sits
-    /// idle; the cleanup path still frees it on `deinit`.
+    ///
+    /// When a metrics exporter was chosen (see
+    /// `MetricProviderConfig.exporter_configured`) the provider owns a
+    /// periodic reader with the interval from `cfg.effectiveMetricReader()`.
+    /// It starts with the first `meter()` call, exports once more on
+    /// `deinit`, and runs on its own thread, so `allocator` must be
+    /// thread-safe. Single-threaded builds export on `forceFlush` and
+    /// `deinit` only. As with every meter, the provider must not move after
+    /// the first `meter()` call.
+    ///
+    /// The resource comes from `cfg.service_name` and
+    /// `cfg.resource_attributes` on top of the SDK defaults. `cfg` may be
+    /// freed before the provider.
     ///
     /// `cfg.metrics.exporter == .prometheus` returns
     /// `error.PrometheusRequiresPullEndpoint` per the factory contract
@@ -280,12 +307,29 @@ pub const MeterProvider = struct {
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Config) !MeterProvider {
         var owned = try exporter_factory.metricExporterFromConfig(allocator, cfg);
         errdefer if (owned) |*o| o.deinit();
+        const resource = try resource_mod.createFromSettings(allocator, cfg.service_name, cfg.resource_attributes);
+        errdefer {
+            resource.deinit();
+            allocator.destroy(resource);
+        }
+        const reader: ?*PeriodicMetricReader = if (owned != null and cfg.metrics.exporterChosen())
+            try allocator.create(PeriodicMetricReader)
+        else
+            null;
+        errdefer if (reader) |r| allocator.destroy(r);
 
         const metrics_cfg: MetricsConfig = .{
+            .resource = resource,
             .default_exporter = if (owned) |o| o.exporter else null,
             .disabled = cfg.disabled,
         };
         var self = try init(allocator, metrics_cfg);
+        if (reader) |r| {
+            // The provider pointer is set by `attach` before any use.
+            r.* = try PeriodicMetricReader.init(allocator, undefined, owned.?.exporter, cfg.effectiveMetricReader());
+        }
+        self.owned_reader = reader;
+        self.owns_resource = true;
         self.owned_exporter = owned;
         owned = null;
         return self;
@@ -294,6 +338,7 @@ pub const MeterProvider = struct {
     pub fn meter(self: *MeterProvider, scope: trace_api.InstrumentationScope) metrics_api.Meter {
         if (comptime build_options.otel_disabled) return .{ .scope = scope };
         if (self.config.disabled) return .{ .scope = scope };
+        self.startOwnedReader();
         return .{
             .ctx = self,
             .scope = scope,
@@ -311,10 +356,24 @@ pub const MeterProvider = struct {
 
     pub fn forceFlush(self: *MeterProvider, timeout_ms: u64) !void {
         for (self.config.readers) |r| try r.forceFlushFn(r.ctx, timeout_ms);
+        if (self.owned_reader) |r| {
+            r.attach(self);
+            try r.forceFlush(timeout_ms);
+        }
+    }
+
+    fn startOwnedReader(self: *MeterProvider) void {
+        const reader = self.owned_reader orelse return;
+        reader.attach(self);
+        if (comptime @import("builtin").single_threaded) return;
+        reader.start() catch |err| {
+            log.warn("metrics are exported on flush only; cannot start the reader: {t}", .{err});
+        };
     }
 
     fn newInstrument(self: *MeterProvider, descriptor: metrics_api.InstrumentDescriptor, scope: trace_api.InstrumentationScope) !*InstrumentBackend {
         const inst = try self.allocator.create(InstrumentBackend);
+        errdefer self.allocator.destroy(inst);
         inst.* = .{
             .descriptor = descriptor,
             .scope = scope,
@@ -322,7 +381,6 @@ pub const MeterProvider = struct {
             .is_monotonic = descriptor.kind == .counter or descriptor.kind == .observable_counter,
             .provider = self,
         };
-        try self.instruments.append(self.allocator, inst);
         if (build_options.use_devnw_metrics and self.config.backend == .devnw) {
             self.registerDevnwMirror(inst) catch {
                 // Mirror registration is best-effort: a duplicate name
@@ -331,6 +389,10 @@ pub const MeterProvider = struct {
                 // tagged `.none` so writes skip the duplicate side.
             };
         }
+        // Last, because a running reader may collect it from here on.
+        self.instruments_mu.lock();
+        defer self.instruments_mu.unlock();
+        try self.instruments.append(self.allocator, inst);
         return inst;
     }
 
@@ -962,7 +1024,13 @@ pub fn collect(provider: *MeterProvider, out_alloc: std.mem.Allocator) ![]exp.Me
     }
 
     const collect_now = provider.clock.now();
-    for (provider.instruments.items) |inst| {
+    const instruments = blk: {
+        provider.instruments_mu.lock();
+        defer provider.instruments_mu.unlock();
+        break :blk try out_alloc.dupe(*InstrumentBackend, provider.instruments.items);
+    };
+    defer out_alloc.free(instruments);
+    for (instruments) |inst| {
         // Take the per-instrument lock for the entire copy window so
         // (a) the source slice cannot grow underneath us, and
         // (b) concurrent recorders observe a consistent view of each

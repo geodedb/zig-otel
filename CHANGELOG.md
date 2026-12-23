@@ -14,8 +14,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sdk.config.resolveWithEnvMap` and `sdk.resource.envMapDetector` take the
   environment from the caller, for programs where the SDK cannot read it
   itself (ENG-8119).
+- `sdk.config.SamplerKind` with `parentbased_always_off` and
+  `parentbased_traceidratio`, `Config.propagator_list`,
+  `Config.effectiveMetricReader`, `MetricProviderConfig.exporter_configured`
+  and `sdk.resource.fromSettings` (ENG-8138).
+
+### Changed
+
+These settings used to be parsed and then ignored. Programs that set them,
+and build their providers with `initFromConfig`, will see a difference
+(ENG-8138). Programs that configure nothing export what they did before,
+except that a service name set in `Config` now appears in the resource.
+
+- The configured sampler and its argument decide which spans are exported.
+  Before, every span was.
+- The service name and resource attributes are part of the resource of
+  traces, metrics and logs. `Config.service_name` is taken from `service.name`
+  in the resource attributes when nothing else sets it.
+- When a metrics exporter is configured, `MeterProvider.initFromConfig`
+  exports metrics at the configured interval from a thread of its own, and
+  once more on `deinit`. Before, it exported none. The allocator has to be
+  thread-safe. Programs that attached their own reader to
+  `config.default_exporter` should remove it to avoid exporting twice.
+- `OTEL_*_EXPORTER=otlp` sends over HTTP in builds with
+  `-Dotel_use_devnw_tls=true`. Before, exporters built from configuration
+  refused to send in every build. Exports are synchronous and have no
+  timeout, so an unresponsive collector can delay a flush or `deinit`.
+- All fields of the `Config` passed to `resolve` override the environment and
+  YAML, including the metric and log endpoints, protocol, headers, timeouts,
+  batch settings, propagator and log level.
+- An invalid `OTEL_TRACES_SAMPLER_ARG` is reported and ignored, as the
+  specification requires, instead of failing `resolve`.
+- `parentbased_always_off` and `parentbased_traceidratio` are no longer
+  treated as `parent_based` and `traceidratio`.
+- Resource attributes are percent-decoded. A malformed list is discarded as a
+  whole. This also applies to `sdk.resource.envDetector`.
 
 ### Fixed
+
+- Exporters built by `sdk.exporter_factory` copy the endpoint and headers.
+  Freeing the `Config` before the provider was a use after free (ENG-8138).
+- `OTEL_BSP_MAX_EXPORT_BATCH_SIZE=0` no longer hangs `forceFlush` (ENG-8138).
+- Creating metric instruments while another thread collects is safe
+  (ENG-8138).
+- A propagator list in `OTEL_PROPAGATORS` is kept in `Config`; without the
+  environment map, `propagatorBundleFromConfig` fell back to the default pair
+  (ENG-8138).
+- The YAML loader behind `-Dotel_use_devnw_config=true` reads `service_name`,
+  `sampler` and `sampler_arg` like the built-in one (ENG-8138).
 
 - `sdk.config.resolve`, and with it `observability_init.Otel.init` in
   consumers, compiles again on Linux and macOS, with and without libc. It

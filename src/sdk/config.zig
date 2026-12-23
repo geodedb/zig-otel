@@ -448,6 +448,9 @@ pub const MetricReaderConfig = struct {
     interval_configured: bool = false,
 };
 
+/// A set of settings, for example `.initMany(&.{ .sampler, .disabled })`.
+pub const Settings = std.EnumSet(Setting);
+
 /// Names for `Config.explicit`. `timeout` and `endpoint` and so on belong to
 /// the OTLP exporter of their signal.
 pub const Setting = enum {
@@ -517,12 +520,13 @@ pub const Config = struct {
     /// PeriodicExportingMetricReader.
     /// GAP-ENV-METRIC-INTERVAL (#35).
     metric_reader: MetricReaderConfig = .{},
-    /// Only for a `Config` passed to `resolve`: settings that apply even
-    /// though they equal their default. `resolve` cannot tell a default
-    /// value written in code from one left out, so it otherwise keeps what
-    /// the environment or YAML says. For example, to always record:
-    /// `.{ .explicit = &.{.sampler} }`, with `sampler` left at `.always_on`.
-    explicit: []const Setting = &.{},
+    /// Settings from code that apply even though they equal their default.
+    /// `resolve` cannot tell a default value written in code from one left
+    /// out, so it otherwise keeps what the environment or YAML says. For
+    /// example, to always record: `.{ .explicit = .initOne(.sampler) }`, with
+    /// `sampler` left at `.always_on`. The resolved `Config` keeps the set, so
+    /// it can be passed to `resolve` again.
+    explicit: Settings = .initEmpty(),
 
     // Ownership bookkeeping — set by loaders that duped from env / YAML.
     // Default Config{} uses static literals everywhere so the defaults
@@ -991,6 +995,7 @@ fn applyLogKey(cfg: *Config, allocator: std.mem.Allocator, key: []const u8, valu
 /// `Config.deinit` can free uniformly.
 fn applyOverrides(cfg: *Config, allocator: std.mem.Allocator, o: Config) !void {
     const defaults: Config = .{};
+    cfg.explicit = o.explicit;
     if (!std.mem.eql(u8, o.file_format, defaults.file_format)) {
         try setOwnedString(&cfg.file_format, &cfg.file_format_owned, allocator, o.file_format);
     }
@@ -1023,7 +1028,7 @@ fn applyOverrides(cfg: *Config, allocator: std.mem.Allocator, o: Config) !void {
 }
 
 fn isExplicit(o: Config, setting: Setting) bool {
-    return std.mem.indexOfScalar(Setting, o.explicit, setting) != null;
+    return o.explicit.contains(setting);
 }
 
 fn override(dst: anytype, value: @TypeOf(dst.*), default: @TypeOf(dst.*), explicit: bool) void {

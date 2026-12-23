@@ -54,11 +54,11 @@ test "values marked explicit win even when they equal the default" {
     try std.testing.expect(from_env.disabled);
     try std.testing.expectEqual(.always_off, from_env.traces.sampler);
 
-    var cfg = try resolveEnv(&vars, .{ .explicit = &.{
+    var cfg = try resolveEnv(&vars, .{ .explicit = .initMany(&.{
         .disabled,         .sampler,            .sampler_arg,            .traces_exporter,
         .metrics_exporter, .logs_exporter,      .traces_endpoint,        .traces_headers,
         .traces_timeout,   .bsp_max_queue_size, .metric_export_interval,
-    } });
+    }) });
     defer cfg.deinit(allocator);
     const defaults: Config = .{};
     try std.testing.expect(!cfg.disabled);
@@ -75,6 +75,21 @@ test "values marked explicit win even when they equal the default" {
     try std.testing.expectEqual(60_000, cfg.effectiveMetricReader().export_interval_ms);
     // Not marked, so the environment still applies.
     try std.testing.expectEqualStrings("http://env.example.com:4318", cfg.logs.otlp.endpoint);
+}
+
+test "values marked explicit survive resolving again" {
+    const vars = [_]Var{
+        .{ "OTEL_TRACES_SAMPLER", "always_off" },
+        .{ "OTEL_EXPORTER_OTLP_TIMEOUT", "5" },
+        .{ "OTEL_METRICS_EXPORTER", "none" },
+    };
+    var first = try resolveEnv(&vars, .{ .explicit = .initMany(&.{ .sampler, .traces_timeout }) });
+    defer first.deinit(allocator);
+    var second = try resolveEnv(&vars, first);
+    defer second.deinit(allocator);
+    try std.testing.expectEqual(.always_on, second.traces.sampler);
+    try std.testing.expectEqual(first.traces.otlp.timeout_ms, second.traces.otlp.timeout_ms);
+    try std.testing.expectEqual(.none, second.metrics.exporter);
 }
 
 test "an interval equal to the default is not replaced by the older field" {

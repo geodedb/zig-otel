@@ -169,7 +169,7 @@ settings; the `Config` may be freed afterwards. Some points to know:
   exporters built from configuration do not send. Both cases log a warning.
 - `resolve` cannot tell a value in code that equals its default from one left
   out, and then keeps the environment's. List such fields in `explicit`:
-  `resolve(allocator, .{ .explicit = &.{ .sampler, .traces_exporter } })`
+  `resolve(allocator, .{ .explicit = .initMany(&.{ .sampler, .traces_exporter }) })`
   always records and prints to stdout.
 - Propagators are not installed by the providers. Build them with
   `otel.sdk.config.propagatorBundleFromConfig`.

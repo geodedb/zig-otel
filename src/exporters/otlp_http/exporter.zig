@@ -23,6 +23,10 @@ const transport_mod = @import("transport.zig");
 const deadline_mod = @import("deadline.zig");
 const time_limit = @import("../../internal/time_limit.zig");
 const compression_mod = @import("compression.zig");
+const partial_success = @import("partial_success.zig");
+
+const log = std.log.scoped(.otel);
+
 const spans_mod = @import("spans.zig");
 const metrics_mod = @import("metrics.zig");
 const logs_mod = @import("logs.zig");
@@ -58,6 +62,9 @@ pub const OtlpHttpExporter = struct {
     closed: bool = false,
     /// Requests that outlived their timeout; null once deinitialized.
     overdue: ?*deadline_mod.Overdue = null,
+    /// Spans, data points and log records that the collector rejected although
+    /// it accepted their export (`partial_success`). They are not sent again.
+    rejected_items: std.atomic.Value(u64) = .init(0),
     /// GAP-SEC-M-6: the response-body buffer is now read-only via the
     /// `lastResponseBody`/`lastResponseStatus` accessors. The fields
     /// remain pub for the in-process httpTransportImpl writer (which
@@ -171,7 +178,7 @@ pub const OtlpHttpExporter = struct {
                 continue;
             };
             switch (transport_mod.retryClassifyHttp(result.status)) {
-                .success => return .success,
+                .success => return self.accepted(arena_alloc, result.body),
                 .partial => return error.PartialSuccess,
                 .fatal => return error.RetryExhausted,
                 .retryable => {
@@ -180,6 +187,17 @@ pub const OtlpHttpExporter = struct {
                 },
             }
         }
+    }
+
+    /// The result of an export that the collector accepted, maybe in part.
+    fn accepted(self: *OtlpHttpExporter, arena_alloc: std.mem.Allocator, body: []const u8) exp.SpanExportResult {
+        const rejected = partial_success.rejectedItems(arena_alloc, switch (self.config.protocol) {
+            .http_protobuf, .grpc => .protobuf,
+            .http_json => .json,
+        }, body);
+        if (rejected == 0) return .success;
+        _ = self.rejected_items.fetchAdd(rejected, .monotonic);
+        return .partial_success;
     }
 
     /// One-shot transport invocation. Switches on the `Transport` tag
@@ -274,7 +292,10 @@ fn maybeGzip(
 
 fn doShutdown(ctx: ?*anyopaque) void {
     const self: *OtlpHttpExporter = @ptrCast(@alignCast(ctx.?));
+    if (self.closed) return;
     self.closed = true;
+    const rejected = self.rejected_items.load(.monotonic);
+    if (rejected > 0) log.warn("spans, data points or log records rejected by the OTLP collector: {d}", .{rejected});
 }
 
 fn doFlush(_: ?*anyopaque, _: u64) anyerror!void {}
@@ -312,4 +333,33 @@ test "each attempt gets only the time that the ones before it left" {
     try std.testing.expect(timeouts.len > 1);
     try std.testing.expect(timeouts[0] <= 20_000);
     for (timeouts[0 .. timeouts.len - 1], timeouts[1..]) |earlier, later| try std.testing.expect(later < earlier);
+}
+
+/// A custom transport whose collector takes only a part.
+fn sendPartly(_: std.mem.Allocator, _: []const u8, _: []const u8, _: ?[]const u8, content_type: []const u8, _: []const u8, _: u64) anyerror!TransportResult {
+    const json = std.mem.eql(u8, content_type, "application/json");
+    return .{ .status = 200, .body = if (json) "{\"partialSuccess\":{\"rejectedSpans\":\"3\"}}" else "\x0a\x02\x08\x03" };
+}
+
+test "items that the collector rejects are counted" {
+    for ([_]struct { @FieldType(OtlpConfig, "protocol"), []const u8 }{
+        .{ .http_protobuf, "application/x-protobuf" },
+        .{ .http_json, "application/json" },
+    }) |case| {
+        var exporter = try OtlpHttpExporter.init(std.testing.allocator, .{ .endpoint = "http://collector.test:4318", .protocol = case[0] });
+        defer exporter.deinit();
+        exporter.transport = .{ .custom = sendPartly };
+        for (0..2) |_| {
+            try std.testing.expectEqual(.partial_success, try exporter.exportSignal(std.testing.allocator, "/v1/traces", case[1], ""));
+        }
+        try std.testing.expectEqual(6, exporter.rejected_items.load(.monotonic));
+    }
+}
+
+test "an export that ran out of time for its retries says so" {
+    var exporter = try OtlpHttpExporter.init(std.testing.allocator, .{ .endpoint = "http://collector.test:4318", .timeout_ms = 20 });
+    defer exporter.deinit();
+    exporter.transport = .{ .custom = BusyTransport.send };
+    BusyTransport.calls = 0;
+    try std.testing.expectError(error.Timeout, exporter.exportSignal(std.testing.allocator, "/v1/traces", "a/b", ""));
 }

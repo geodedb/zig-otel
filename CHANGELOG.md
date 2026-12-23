@@ -38,7 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   had stayed at 0.1.30.
 - On Windows, timestamps are no longer 0, the wait between export retries
   really happens, and trace and span IDs no longer repeat between processes.
-  Programs there now import `bcrypt.dll` for `BCryptGenRandom` (ENG-8142).
+  Programs there now import `bcrypt.dll` for `BCryptGenRandom`. Those that
+  link the static library without the Zig build system must add `-lbcrypt`,
+  or fail with "undefined symbol: BCryptGenRandom" (ENG-8142).
 - Timestamps are no longer 0 on the BSDs and visionOS, nor on WASI, where
   waits and ID seeds now work too. Systems without a clock or random source,
   such as freestanding and UEFI, need their own `Clock` and `IdGenerator`

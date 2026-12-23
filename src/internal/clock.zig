@@ -39,9 +39,11 @@ const has_libc_clock = switch (builtin.os.tag) {
 /// rejects the query; downstream code treats 0 as "no timestamp available"
 /// and keeps going.
 ///
-/// Systems without a clock source here (such as freestanding, UEFI,
-/// Emscripten and illumos) always return 0. Programs for them must pass their
-/// own `Clock` and explicit timestamps.
+/// Systems without a clock source here always return 0. On freestanding and
+/// UEFI targets programs must pass their own `Clock` and explicit timestamps.
+/// On Emscripten, Haiku, illumos and Serenity only the API can be used, with
+/// explicit timestamps: the tracer provider and the OTLP exporters do not
+/// compile there for lack of a random source (see `id.zig`).
 pub fn unixNanoNow() u64 {
     switch (builtin.os.tag) {
         .linux => {

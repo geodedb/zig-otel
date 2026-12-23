@@ -95,6 +95,10 @@ one more resource attribute, `service.name`.
 
 ### Fixed
 
+- `-Dtsan=true` now checks something in Debug builds on x86_64, where Zig's own
+  backend ignored it. It covers every test program, a program with a deliberate
+  race fails the run when the sanitizer is blind, and targets on which it
+  cannot work are refused (ENG-8173).
 - A collector that broke off or corrupted the body of its response crashed the
   program in builds with `-Dotel_use_devnw_tls=true` (ENG-8138).
 - A `BatchSpanProcessor` of the caller could use the spans of its provider

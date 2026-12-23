@@ -9,7 +9,10 @@ pub fn build(b: *std.Build) void {
 
     const otel_profiles = b.option(bool, "otel_profiles", "Enable experimental OTLP profiles export") orelse false;
     const deprecated_span_events = b.option(bool, "deprecated_span_events", "Enable deprecated Span.addEvent shim bridged to logs") orelse false;
-    const tsan = b.option(bool, "tsan", "Enable ThreadSanitizer on test artifacts") orelse false;
+    const tsan = b.option(bool, "tsan", "Run the test programs with ThreadSanitizer (links libc)") orelse false;
+    if (tsan) if (sanitizerProblem(b.graph.host.result, target.result)) |problem| {
+        std.process.fatal("-Dtsan=true does not work for {s}: {s}", .{ target.result.zigTriple(b.allocator) catch @panic("OOM"), problem });
+    };
     const no_cli = b.option(bool, "no-cli", "Skip building the CLI executable (library-only build)") orelse false;
     const use_devnw_slog = b.option(bool, "otel_use_devnw_slog", "Route std.log bridge through DevNW slog") orelse false;
     const use_devnw_json = b.option(bool, "otel_use_devnw_json", "Route OTLP/JSON encoding through DevNW json") orelse false;
@@ -203,7 +206,6 @@ pub fn build(b: *std.Build) void {
     // ------------------------------------------------------------------
     const unit_step = b.step("test", "Run unit tests");
     const unit_tests = b.addTest(.{ .root_module = otel_module });
-    if (tsan) unit_tests.root_module.sanitize_thread = true;
     unit_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
     // NEW-H-1 / GAP-SEC-M-2: shared manifest engine module.
@@ -307,7 +309,6 @@ pub fn build(b: *std.Build) void {
             },
         });
         const t = b.addTest(.{ .root_module = m });
-        if (tsan) t.root_module.sanitize_thread = true;
         unit_step.dependOn(&b.addRunArtifact(t).step);
         check_step.dependOn(&t.step);
     }
@@ -326,7 +327,6 @@ pub fn build(b: *std.Build) void {
             },
         });
         const t = b.addTest(.{ .root_module = manifest_test_module });
-        if (tsan) t.root_module.sanitize_thread = true;
         unit_step.dependOn(&b.addRunArtifact(t).step);
         check_step.dependOn(&t.step);
     }
@@ -344,7 +344,6 @@ pub fn build(b: *std.Build) void {
             },
         });
         const t = b.addTest(.{ .root_module = m });
-        if (tsan) t.root_module.sanitize_thread = true;
         const run = b.addRunArtifact(t);
         clearOtelVariables(b, run);
         run.setEnvironmentVariable("OTEL_SERVICE_NAME", "eng-8119-service");
@@ -394,11 +393,6 @@ pub fn build(b: *std.Build) void {
             }),
         });
         for ([_]*std.Build.Step.Compile{ t, identity, uniqueness }) |artifact| {
-            if (tsan) {
-                artifact.root_module.sanitize_thread = true;
-                // Zig's own x86_64 backend accepts the flag but instruments nothing.
-                artifact.use_llvm = true;
-            }
             unit_step.dependOn(&b.addRunArtifact(artifact).step);
             check_step.dependOn(&artifact.step);
         }
@@ -417,7 +411,6 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        if (tsan) exe.root_module.sanitize_thread = true;
         const run = b.addRunArtifact(exe);
         clearOtelVariables(b, run);
         run.setEnvironmentVariable("OTEL_SERVICE_NAME", "eng-8119-service");
@@ -447,7 +440,6 @@ pub fn build(b: *std.Build) void {
         // the same flag) so the grpc-zig source files are owned by a
         // single module in the compilation.
         const t = b.addTest(.{ .root_module = grpc_test_module });
-        if (tsan) t.root_module.sanitize_thread = true;
         unit_step.dependOn(&b.addRunArtifact(t).step);
         check_step.dependOn(&t.step);
     }
@@ -646,7 +638,6 @@ pub fn build(b: *std.Build) void {
         },
     });
     const remote_test = b.addTest(.{ .root_module = remote_test_module });
-    if (tsan) remote_test.root_module.sanitize_thread = true;
     const remote_test_run = b.addRunArtifact(remote_test);
     // Always re-run — depends on env vars + the remote endpoint, never on cached state.
     remote_test_run.has_side_effects = true;
@@ -740,7 +731,6 @@ pub fn build(b: *std.Build) void {
     // standalone std-only module; testing it does not require any otel
     // imports, so the build step stays lightweight.
     const framework_test = b.addTest(.{ .root_module = framework_module });
-    if (tsan) framework_test.root_module.sanitize_thread = true;
     const framework_test_step = b.step("bench-framework-test", "Run benchmark framework unit tests");
     framework_test_step.dependOn(&b.addRunArtifact(framework_test).step);
 
@@ -753,9 +743,75 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const loopback_test = b.addTest(.{ .root_module = loopback_test_module });
-    if (tsan) loopback_test.root_module.sanitize_thread = true;
     const loopback_test_step = b.step("bench-loopback-test", "Run loopback HTTP discard server tests");
     loopback_test_step.dependOn(&b.addRunArtifact(loopback_test).step);
+
+    if (tsan) {
+        unit_step.dependOn(addSanitizerGuard(b, target, optimize));
+        // Last, so that it finds every program that the steps run or compile.
+        for ([_]*std.Build.Step{ unit_step, check_step, remote_step, framework_test_step, loopback_test_step }) |step| {
+            sanitizeTestPrograms(step);
+        }
+    }
+}
+
+/// Why ThreadSanitizer cannot work for `target`, or null if it can. Zig 0.16
+/// would fail with compiler errors in the runtime library, or build a program
+/// that crashes.
+fn sanitizerProblem(host: std.Target, target: std.Target) ?[]const u8 {
+    switch (target.cpu.arch) {
+        .x86_64, .aarch64, .loongarch64, .mips64, .mips64el, .powerpc64, .powerpc64le, .riscv64, .s390x => {},
+        else => return "it does not support this processor",
+    }
+    switch (target.os.tag) {
+        .linux, .freebsd, .netbsd => {},
+        .macos => if (host.os.tag != .macos) return "for macOS it needs Apple's SDK, so build on a Mac",
+        else => return "it does not support this system",
+    }
+    if (target.abi.isMusl()) return "programs linked with musl crash at startup, use the gnu ABI";
+    return null;
+}
+
+/// The only place that turns ThreadSanitizer on: for each test program that
+/// `step` runs or compiles. Imported modules inherit the setting.
+fn sanitizeTestPrograms(step: *std.Build.Step) void {
+    for (step.dependencies.items) |dependency| {
+        const program = if (dependency.cast(std.Build.Step.Run)) |run|
+            run.producer orelse continue
+        else
+            dependency.cast(std.Build.Step.Compile) orelse continue;
+        program.root_module.sanitize_thread = true;
+        // Zig's own backend, the default for Debug on x86_64, accepts the
+        // flag but instruments nothing.
+        program.use_llvm = true;
+    }
+}
+
+/// ENG-8173: a program with a deliberate race, which fails the test run when
+/// the sanitizer does not report it.
+fn addSanitizerGuard(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step {
+    // The race is in an imported module, as the code under test is.
+    const racy_counter = b.createModule(.{
+        .root_source_file = b.path("test/tsan_racy_counter.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const guard = b.addExecutable(.{
+        .name = "tsan-guard",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/tsan_guard.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "racy_counter", .module = racy_counter }},
+        }),
+    });
+    const run = b.addRunArtifact(guard);
+    run.setName("run tsan-guard (must report its deliberate race)");
+    // Whoever runs the build may have set other options.
+    run.setEnvironmentVariable("TSAN_OPTIONS", "");
+    run.expectStdErrMatch("WARNING: ThreadSanitizer: data race");
+    run.expectExitCode(66);
+    return &run.step;
 }
 
 /// Keep the OTEL_* variables of whoever runs the build out of a test that

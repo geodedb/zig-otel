@@ -211,6 +211,6 @@ integration bench (`benchmarks/integration/main.zig`) drives the real
 exporter against a self-contained, in-tree threaded HTTP discard server
 (`benchmarks/integration/loopback_server.zig`, Linux-only, no
 third-party dependency); see `docs/DEPENDENCIES.md` for the dependency
-declaration. Optionally run `bench-integration` under `-Dtsan=true` for
+declaration. Run `bench-loopback-test` with `-Dtsan=true` for
 thread-sanitizer coverage of the loopback server's cross-thread `err`
-contract.
+contract; the option does not affect the bench programs.

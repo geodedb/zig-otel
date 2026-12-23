@@ -226,6 +226,7 @@ zig version                                        # must print 0.16.0
 zig fmt --check build.zig src test tools examples  # zero diff
 zig build test -Doptimize=Debug                    # leak-free
 zig build test -Doptimize=ReleaseSafe              # leak-free
+zig build test -Dtsan=true                         # reports no race but its own
 zig build golden -- trace-context                  # exact stdout match
 zig build golden -- signals                        # exact stdout match
 zig build golden -- invalid-traceparent            # exit 2, stderr message

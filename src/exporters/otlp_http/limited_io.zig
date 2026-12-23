@@ -371,6 +371,15 @@ fn connectWithin(addresses: []const net.IpAddress, timeout_ms: u64) !net.Socket 
     return connectFirst(addresses);
 }
 
+fn openDescriptors() usize {
+    var count: usize = 0;
+    for (0..1024) |fd| {
+        const rc = posix.system.fcntl(@intCast(fd), posix.F.GETFD, @as(usize, 0));
+        if (posix.errno(rc) == .SUCCESS) count += 1;
+    }
+    return count;
+}
+
 test "an address that does not answer does not hold up the others" {
     // Linux drops connection attempts to a listener with a full queue.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
@@ -386,11 +395,15 @@ test "an address that does not answer does not hold up the others" {
     defer for (fill) |fd| closeSocket(fd);
 
     const silent_address = silent.socket.address;
+    const open_before = openDescriptors();
     const socket = try connectWithin(&.{ silent_address, working.socket.address }, 60_000);
     defer closeSocket(socket.handle);
+    // The attempt that lost is closed.
+    try std.testing.expectEqual(open_before + 1, openDescriptors());
     try std.testing.expectEqual(working.socket.address.getPort(), socket.address.getPort());
 
     try std.testing.expectError(error.Timeout, connectWithin(&.{ silent_address, silent_address }, 400));
+    try std.testing.expectEqual(open_before + 1, openDescriptors());
 }
 
 test "a refused address is followed by the next one" {
@@ -407,4 +420,27 @@ test "a refused address is followed by the next one" {
     defer closeSocket(socket.handle);
     try std.testing.expectEqual(working.socket.address.getPort(), socket.address.getPort());
     try std.testing.expectError(error.ConnectionRefused, connectWithin(&.{refused}, 60_000));
+}
+
+test "nothing is read or written after the deadline, even if the socket is ready" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = sync.io();
+    var any: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try any.listen(io, .{});
+    defer listener.deinit(io);
+    const socket = try connectWithin(&.{listener.socket.address}, 60_000);
+    defer closeSocket(socket.handle);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    var peer_writer = peer.writer(io, &.{});
+    try peer_writer.interface.writeAll("data");
+
+    var buf: [2]u8 = undefined;
+    var buffers = [_][]u8{&buf};
+    // Waits until the data has arrived.
+    try std.testing.expect(try read(null, socket.handle, &buffers) > 0);
+    const scope = time_limit.start(0);
+    defer scope.end();
+    try std.testing.expectError(error.Timeout, read(null, socket.handle, &buffers));
+    try std.testing.expectError(error.ConnectionResetByPeer, write(null, socket.handle, "x", &.{""}, 1));
 }

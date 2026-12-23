@@ -425,7 +425,7 @@ const FirstRequest = struct {
 };
 
 test "metrics are exported without a flush, while instruments are created" {
-    if (build_options.otel_disabled) return error.SkipZigTest;
+    if (build_options.otel_disabled or @import("builtin").single_threaded) return error.SkipZigTest;
     var cfg = try resolveEnv(&.{ .{ "OTEL_METRICS_EXPORTER", "otlp" }, .{ "OTEL_METRIC_EXPORT_INTERVAL", "1" } }, null);
     defer cfg.deinit(allocator);
     var mp = try MeterProvider.initFromConfig(allocator, &cfg);
@@ -474,7 +474,7 @@ fn devnwYaml(cfg: *Config, a: std.mem.Allocator, source: []const u8) anyerror!vo
 
 test "OTEL_TRACES_EXPORTER=otlp reaches the configured endpoint" {
     // The real HTTP transport against a server in this process.
-    if (build_options.otel_disabled or !build_options.use_devnw_tls) return error.SkipZigTest;
+    if (build_options.otel_disabled or !build_options.use_devnw_tls or @import("builtin").single_threaded) return error.SkipZigTest;
     var server = try loopback.startLoopbackHttps(allocator);
     defer server.destroy();
     var buf: [64]u8 = undefined;
@@ -568,7 +568,7 @@ test "providers free everything when an allocation fails" {
 // ---- Collectors that do not answer -----------------------------------------
 
 test "OTEL_EXPORTER_OTLP_TIMEOUT ends an export to a silent collector" {
-    if (build_options.otel_disabled or !build_options.use_devnw_tls) return error.SkipZigTest;
+    if (build_options.otel_disabled or !build_options.use_devnw_tls or @import("builtin").single_threaded) return error.SkipZigTest;
     // The system completes the connection; nobody ever reads from it.
     var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try address.listen(io(), .{ .reuse_address = true });

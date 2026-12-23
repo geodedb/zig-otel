@@ -134,7 +134,7 @@ test "PeriodicMetricReader: forceFlush surfaces export failure (inline)" {
 }
 
 test "PeriodicMetricReader: forceFlush surfaces export failure (threaded)" {
-    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     var resource = try sdk_resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
     var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });
@@ -165,7 +165,7 @@ test "PeriodicMetricReader: forceFlush surfaces export failure (threaded)" {
 // ---- Test 1: interval-driven export ----
 
 test "PeriodicMetricReader: interval drives multiple exports" {
-    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     var resource = try sdk_resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
     var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });
@@ -195,7 +195,7 @@ test "PeriodicMetricReader: interval drives multiple exports" {
 // ---- Test 2: force-flush synchronously runs a cycle ----
 
 test "PeriodicMetricReader: forceFlush runs a cycle synchronously" {
-    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     var resource = try sdk_resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
     var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });
@@ -226,7 +226,7 @@ test "PeriodicMetricReader: forceFlush runs a cycle synchronously" {
 // ---- Test 3: prompt shutdown ----
 
 test "PeriodicMetricReader: shutdown is prompt even with long interval" {
-    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     var resource = try sdk_resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
     var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });
@@ -270,7 +270,7 @@ fn obsCb(user_ctx: ?*anyopaque, observer: api_metrics.Observer) anyerror!void {
 }
 
 test "PeriodicMetricReader: observable counter exported on cycle" {
-    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     var resource = try sdk_resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
     var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });
@@ -338,7 +338,7 @@ test "PeriodicMetricReader: forceFlush before start runs inline" {
 // ---- Test 6: lifecycle uses in-memory exporter for end-to-end shape ----
 
 test "PeriodicMetricReader: in-memory exporter receives metrics" {
-    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     var resource = try sdk_resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
     var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });

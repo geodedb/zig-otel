@@ -215,8 +215,10 @@ pub const PeriodicMetricReader = struct {
 
     /// Spawn the timer thread. Idempotent — calling on an already-running
     /// reader is a no-op so callers can plumb start() through builders
-    /// without extra bookkeeping.
+    /// without extra bookkeeping. Fails in single-threaded builds, where
+    /// `forceFlush` and `shutdown` export on the calling thread.
     pub fn start(self: *PeriodicMetricReader) !void {
+        if (@import("builtin").single_threaded) return error.ThreadsUnavailable;
         self.mu.lock();
         defer self.mu.unlock();
         if (self.state == .running) return;

@@ -26,6 +26,10 @@ const StuckExporter = struct {
     failure: anyerror = error.Timeout,
     /// Let failing calls wait for the time limit of the caller first.
     waits: bool = false,
+    /// After that, go on for a while and use the spans, which an exporter of
+    /// a user may do.
+    lingers: bool = false,
+    ended: std.atomic.Value(u32) = .init(0),
     limited: std.atomic.Value(bool) = .init(false),
     entered: std.Io.Event = .unset,
 
@@ -45,8 +49,13 @@ const StuckExporter = struct {
             const backstop = time_limit.after(20_000);
             _ = time_limit.waitUntil(&never, time_limit.earliest(time_limit.current(), backstop));
             if (time_limit.hasPassed(backstop)) return error.NotLimited;
+            if (self.lingers) {
+                std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+                std.testing.expectEqualStrings("work", items[0].name) catch return error.SpanGone;
+            }
         }
         if (time_limit.current() != .none) self.limited.store(true, .release);
+        _ = self.ended.fetchAdd(1, .acq_rel);
         return self.failure;
     }
 
@@ -128,15 +137,18 @@ test "a timeout before shutdown does not stop the last export" {
 test "shutdown brings forward the end of a running export" {
     if (build_options.otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     for ([_]u32{ 0, 1 }) |workers| {
-        var exporter: StuckExporter = .{ .waits = true };
+        var exporter: StuckExporter = .{ .waits = true, .lingers = true };
         var tp = try TracerProvider.init(allocator, .{ .default_exporter = exporter.spans(), .bsp_options = bspOptions(workers) });
         tp.default_processor.batch.options.max_export_batch_size = 1;
         // Without the pool, the thread that ends a span exports it.
         const producer = try std.Thread.spawn(.{}, endOneSpan, .{&tp});
         exporter.entered.waitUncancelable(io);
         shutdownWithin(&tp, 100);
+        // The spans may go now.
+        const ended = exporter.ended.load(.acquire);
         producer.join();
         defer tp.deinit();
+        try std.testing.expectEqual(1, ended);
         try std.testing.expect(exporter.limited.load(.acquire));
     }
 }

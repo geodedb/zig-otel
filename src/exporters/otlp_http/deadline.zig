@@ -439,11 +439,35 @@ test "signals do not end the wait before the deadline" {
     defer server.listener.deinit(sync.io());
     const overdue = try Overdue.create();
     defer overdue.release();
-    const scope = time_limit.start(500);
-    defer scope.end();
     const request: Request = .{ .url = try server.url("http"), .headers = &.{}, .body = "" };
-    try std.testing.expectError(error.Timeout, post(overdue, request));
-    try std.testing.expect(time_limit.hasPassed(time_limit.current()));
+    // The wait of the caller, and then the request itself on this thread.
+    for ([_]bool{ true, false }) |posted| {
+        const scope = time_limit.start(300);
+        defer scope.end();
+        if (posted) {
+            try std.testing.expectError(error.Timeout, post(overdue, request));
+        } else {
+            const job = try Job.create(overdue, request);
+            defer job.release();
+            defer job.release();
+            try std.testing.expect(std.meta.isError(job.fetchLimited()));
+        }
+        try std.testing.expect(time_limit.hasPassed(time_limit.current()));
+    }
+}
+
+test "a server that sends byte by byte cannot keep the request going" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    inline for (testing_mechanisms) |mechanism| {
+        const overdue = try Overdue.create();
+        defer overdue.release();
+        // Never a complete header, and always something to read.
+        var server = try ScriptedServer.init("x", .drip);
+        try server.start();
+        defer server.deinit();
+        try std.testing.expectError(error.Timeout, postTo(mechanism, overdue, &server, 300));
+        try expectAllEnded(overdue);
+    }
 }
 
 test "overdue requests of one exporter do not stop another" {
@@ -472,6 +496,7 @@ test "overdue requests of one exporter do not stop another" {
 }
 
 test "a passed deadline sends nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
     const overdue = try Overdue.create();
     defer overdue.release();
     const request: Request = .{ .url = "http://127.0.0.1:9/", .headers = &.{}, .body = "" };

@@ -851,3 +851,33 @@ test "a pause between retries ends with the time limit" {
     var st: RetryState = .{ .policy = .{ .initial_backoff_ms = 20_000_000, .max_backoff_ms = 20_000_000, .max_elapsed_ms = std.math.maxInt(u64) } };
     try std.testing.expect(!st.shouldRetry(&prng));
 }
+
+test "a task of the pool is counted as ended only under the mutex" {
+    // Else `forceFlush` can miss it between its check and its sleep.
+    if (!build_options.use_devnw_pool) return error.SkipZigTest;
+    const Null = struct {
+        fn exportSpans(_: ?*anyopaque, _: []const SpanData) anyerror!SpanExportResult {
+            return .success;
+        }
+        fn shutdown(_: ?*anyopaque) void {}
+        fn flush(_: ?*anyopaque, _: u64) anyerror!void {}
+    };
+    var resource = Resource.init(std.testing.allocator);
+    defer resource.deinit();
+    const exporter: SpanExporter = .{ .ctx = null, .exportFn = Null.exportSpans, .shutdownFn = Null.shutdown, .forceFlushFn = Null.flush };
+    const bsp = try BatchSpanProcessor.init(std.testing.allocator, exporter, &resource, .{});
+    defer bsp.deinit();
+
+    bsp.pending_tasks = 1;
+    bsp.mutex.lock();
+    const thread = std.Thread.spawn(.{}, async_pool.drainCompleted, .{bsp}) catch |err| {
+        bsp.mutex.unlock();
+        return err;
+    };
+    _ = time_limit.sleep(50 * std.time.ns_per_ms);
+    const counted = @atomicLoad(u32, &bsp.pending_tasks, .acquire) == 0;
+    bsp.mutex.unlock();
+    thread.join();
+    try std.testing.expect(!counted);
+    try std.testing.expectEqual(0, bsp.pending_tasks);
+}

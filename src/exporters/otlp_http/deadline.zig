@@ -24,9 +24,14 @@
 //
 // Ownership: a queue owns its spans until an export takes a batch, and the
 // export gives them back to the provider when it ends, sent or not. Shutdown
-// therefore stops the timer and the workers, waits for the exports that run
-// elsewhere, and drops what is left in the queue. After that no thread refers
-// to the spans, the processor or the exporter.
+// therefore stops the timer and the workers, waits until the other threads
+// have left the processor, and drops what is left in the queue. After that
+// these threads use neither the spans, the processor nor the exporter.
+//
+// This wait has no limit of its own: it is short because this exporter ends
+// at the deadline. With an exporter that does not, shutdown lasts as long as
+// the export, and nothing is freed before. Threads that enter the processor
+// during or after `deinit` are not covered; the program has to prevent that.
 //
 // The thread of a request is the exception, because a name lookup cannot be
 // interrupted. It shares nothing with the caller but a reference-counted

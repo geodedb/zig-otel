@@ -157,6 +157,68 @@ fn endOneSpan(tp: *TracerProvider) void {
     endSpans(tp, 1) catch unreachable;
 }
 
+test "a processor is freed only after the threads that end spans have left it" {
+    if (build_options.otel_disabled or builtin.single_threaded) return error.SkipZigTest;
+    for (0..20) |round| {
+        var exporter: StuckExporter = .{ .waits = true };
+        // Its memory is unmapped when freed, so that a late access crashes.
+        var tp = try TracerProvider.init(std.heap.page_allocator, .{
+            .default_exporter = exporter.spans(),
+            .bsp_options = bspOptions(@intCast(round % 2)),
+        });
+        tp.default_processor.batch.options.max_export_batch_size = 1;
+        var producers: [3]std.Thread = undefined;
+        // One exports, and the others wait for it with a span in the queue.
+        const tracer = tp.tracer(.{ .name = "eng-8138" });
+        for (&producers) |*producer| {
+            const span = try tracer.startSpan(Context.empty(), "work", .{});
+            producer.* = try std.Thread.spawn(.{}, otel.api.trace.Span.end, .{ span, null });
+        }
+        exporter.entered.waitUncancelable(io);
+        while (queued(tp.default_processor.batch) < 2) std.Thread.yield() catch {};
+        shutdownWithin(&tp, 1);
+        tp.deinit();
+        for (producers) |producer| producer.join();
+    }
+}
+
+/// Takes its time before it accepts a span back.
+const SlowRecycler = struct {
+    entered: std.Io.Event = .unset,
+    returned: std.atomic.Value(bool) = .init(false),
+
+    fn take(ctx: *anyopaque, _: *otel.api.trace.SpanState) bool {
+        const self: *SlowRecycler = @ptrCast(@alignCast(ctx));
+        self.entered.set(io);
+        std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+        self.returned.store(true, .release);
+        return false;
+    }
+};
+
+test "shutdown waits until the spans of a running export are given back" {
+    if (build_options.otel_disabled or builtin.single_threaded) return error.SkipZigTest;
+    var exporter: StuckExporter = .{ .failures = 0 };
+    var tp = try TracerProvider.init(allocator, .{ .default_exporter = exporter.spans(), .bsp_options = bspOptions(0) });
+    defer tp.deinit();
+    tp.default_processor.batch.options.max_export_batch_size = 1;
+    var recycler: SlowRecycler = .{};
+    const span = try tp.tracer(.{ .name = "eng-8138" }).startSpan(Context.empty(), "work", .{});
+    span.state.?.recycler = .{ .ctx = &recycler, .returnFn = SlowRecycler.take };
+    const producer = try std.Thread.spawn(.{}, otel.api.trace.Span.end, .{ span, null });
+    recycler.entered.waitUncancelable(io);
+    tp.shutdown();
+    const returned = recycler.returned.load(.acquire);
+    producer.join();
+    try std.testing.expect(returned);
+}
+
+fn queued(bsp: *exp.BatchSpanProcessor) usize {
+    bsp.mutex.lock();
+    defer bsp.mutex.unlock();
+    return bsp.queue.items.len;
+}
+
 test "shutdown leaves no span in a processor of the caller" {
     if (build_options.otel_disabled) return error.SkipZigTest;
     for ([_]u32{ 0, 1 }) |workers| {

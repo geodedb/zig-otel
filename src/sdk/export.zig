@@ -216,9 +216,9 @@ pub const BatchSpanProcessor = struct {
     /// Spans that were not exported: the queue was full, their export failed,
     /// or shutdown did not get to them. Guarded by `mutex`.
     dropped: u32 = 0,
-    /// Batches taken from the queue whose spans are not recycled yet, on any
-    /// thread. Guarded by `mutex`.
-    in_flight: u32 = 0,
+    /// Threads of others that are in `onEnd` or `forceFlush`, from their first
+    /// access to the processor to their last. `deinit` waits for them.
+    visitors: std.atomic.Value(u32) = .init(0),
     /// Set when shutdown begins: spans that end from now on are dropped.
     /// Guarded by `mutex`.
     stopping: bool = false,
@@ -342,20 +342,34 @@ pub const BatchSpanProcessor = struct {
         return true;
     }
 
-    /// End the timer and the workers, wait for exports on other threads and
-    /// drop what is left. Afterwards nothing here refers to a span. The
-    /// built-in OTLP/HTTP exporter ends at `deadline`; one that ignores the
-    /// time limit is waited for, because it still uses the spans.
+    /// End the timer and the workers, wait for the other threads in the
+    /// processor and drop what is left. Afterwards no thread uses a span, the
+    /// exporter or the processor.
+    ///
+    /// The threads leave soon after `deadline`, unless an exporter ignores
+    /// the time limit. The wait then goes on for as long as that takes.
+    /// Giving up would not be safe even if the processor were never freed,
+    /// because the caller frees the exporter, and the provider the spans.
+    ///
+    /// A thread that enters only after the wait cannot be noticed: whoever
+    /// calls `deinit` has to make sure that no more spans end.
     fn endExports(self: *BatchSpanProcessor) void {
         self.stopWorkers();
-        while (true) {
-            self.mutex.lock();
-            const running = self.in_flight;
-            if (running == 0) self.dropQueued();
-            self.mutex.unlock();
-            if (running == 0) return;
+        while (self.visitors.load(.acquire) > 0) {
             std.Io.sleep(internal_sync.io(), .fromMilliseconds(1), .awake) catch {};
         }
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.dropQueued();
+    }
+
+    fn enter(self: *BatchSpanProcessor) void {
+        _ = self.visitors.fetchAdd(1, .acquire);
+    }
+
+    /// Nothing of the processor may be used after this, not even a mutex.
+    fn leave(self: *BatchSpanProcessor) void {
+        _ = self.visitors.fetchSub(1, .release);
     }
 
     /// The pool itself stays until `deinit`, because threads that end spans
@@ -396,7 +410,6 @@ pub const BatchSpanProcessor = struct {
         const rem = self.queue.items.len - n;
         std.mem.copyForwards(*trace_api.SpanState, self.queue.items[0..rem], self.queue.items[n..]);
         self.queue.shrinkRetainingCapacity(rem);
-        self.in_flight += 1;
         return out;
     }
 
@@ -438,9 +451,6 @@ pub const BatchSpanProcessor = struct {
     fn release(self: *BatchSpanProcessor, batch: []*trace_api.SpanState) void {
         for (batch) |s| s.recycle();
         self.allocator.free(batch);
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.in_flight -= 1;
     }
 
     fn givesUp(self: *BatchSpanProcessor) bool {
@@ -561,6 +571,8 @@ const async_pool = if (build_options.use_devnw_pool) struct {
 
 fn batchOnEnd(ctx: ?*anyopaque, span: *trace_api.SpanState) void {
     const self: *BatchSpanProcessor = @ptrCast(@alignCast(ctx.?));
+    self.enter();
+    defer self.leave();
     const should_flush = enqueue(self, span) orelse return span.recycle();
     if (!should_flush) return;
 
@@ -591,6 +603,8 @@ fn enqueue(self: *BatchSpanProcessor, span: *trace_api.SpanState) ?bool {
 /// batch, and is returned after the remaining ones were exported.
 fn batchForceFlush(ctx: ?*anyopaque, timeout_ms: u64) anyerror!void {
     const self: *BatchSpanProcessor = @ptrCast(@alignCast(ctx.?));
+    self.enter();
+    defer self.leave();
     const outer = time_limit.start(timeout_ms);
     defer outer.end();
     const scope = time_limit.follow(&self.deadline);

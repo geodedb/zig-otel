@@ -16,9 +16,8 @@
 //!   - otel.sdk.logs.LoggerProvider.initFromConfig(alloc, *const Config) !LP
 //! `resolve` layers defaults, environment, YAML (OTEL_CONFIG_FILE) and the
 //! `Config` passed as its second argument; later layers win.
-//! `initFromConfig` builds the exporters and the span batch settings from the
-//! result. It does not yet apply the sampler, service name and resource
-//! attributes (ENG-8138).
+//! `initFromConfig` takes the exporter, resource, sampler, span batch settings
+//! and metric interval from the result.
 
 const std = @import("std");
 const otel = @import("otel");
@@ -67,7 +66,7 @@ pub const Otel = struct {
         // OTLP/HTTP exporter + sampler defaults are wired by initFromConfig
         // from `cfg.traces.*` / `cfg.metrics.*` / `cfg.logs.*`. To force a
         // 5% parent-based ratio default when env didn't pick one, the
-        // caller would patch `cfg.traces.sampler = .parent_based;
+        // caller would patch `cfg.traces.sampler = .parentbased_traceidratio;
         // cfg.traces.sampler_arg = 0.05;` BEFORE the `initFromConfig` call.
         var tp = try otel.sdk.trace.TracerProvider.initFromConfig(allocator, &cfg);
         errdefer tp.deinit();

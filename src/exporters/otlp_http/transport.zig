@@ -15,13 +15,15 @@
 // dispatch to a `switch` that is type-checked and exhaustive.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
+const deadline_mod = @import("deadline.zig");
 const headers = @import("headers.zig");
 
 /// Buffer the in-process stdlib transport uses to capture the most
 /// recent response body. Held inline on the exporter struct so callers
 /// can inspect partial-success responses without re-issuing the call.
-pub const last_response_body_capacity: usize = 1024;
+pub const last_response_body_capacity: usize = deadline_mod.response_capacity;
 
 pub const TransportResult = struct {
     status: u16,
@@ -119,6 +121,11 @@ pub fn isRetryableTransportError(err: anyerror) bool {
 /// Returns `error.UnsupportedTransport` when the flag is off or the
 /// caller did not plumb an `io`, preserving the loud-failure contract.
 ///
+/// Returns `error.Timeout` once the time limit of the calling thread has
+/// passed, whatever the request is waiting for. To make that possible the request runs on its own thread
+/// and on an `Io` of the SDK; `io_opt` then only says that sending is wanted.
+/// Single-threaded builds use `io_opt` itself and have no time limit.
+///
 /// `endpoint` and `header_str` come from the exporter's `OtlpConfig`.
 /// `last_body_buf` and `last_body_len` are pointers into the
 /// exporter's response-stash so collectors-side error bodies are
@@ -127,6 +134,7 @@ pub fn isRetryableTransportError(err: anyerror) bool {
 pub fn httpTransportImpl(
     allocator: std.mem.Allocator,
     io_opt: ?std.Io,
+    overdue: *deadline_mod.Overdue,
     endpoint: []const u8,
     header_str: ?[]const u8,
     path: []const u8,
@@ -164,31 +172,18 @@ pub fn httpTransportImpl(
         }
     }
 
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
+    const request: deadline_mod.Request = .{ .url = full_url, .headers = headers_list.items, .body = body };
+    const response = if (builtin.single_threaded)
+        try deadline_mod.fetch(allocator, io, request)
+    else
+        try deadline_mod.post(overdue, request);
 
-    // Capture the response body so callers can introspect partial-success
-    // info and collector-side error messages without re-issuing the call.
-    // Sized to the OtlpHttpExporter's stash so we never copy more than
-    // the caller can hold; over-large payloads are truncated.
-    var resp_writer: std.Io.Writer.Allocating = .init(allocator);
-    defer resp_writer.deinit();
-
-    const result = try client.fetch(.{
-        .location = .{ .url = full_url },
-        .method = .POST,
-        .payload = body,
-        .extra_headers = headers_list.items,
-        .response_writer = &resp_writer.writer,
-    });
-
-    const written = resp_writer.written();
-    const stash_len = @min(written.len, last_body_buf.len);
-    @memcpy(last_body_buf[0..stash_len], written[0..stash_len]);
-    last_body_len.* = stash_len;
-    last_status.* = @intFromEnum(result.status);
-
-    return .{ .status = @intFromEnum(result.status), .body = last_body_buf[0..stash_len] };
+    // Kept so callers can introspect partial-success info and collector-side
+    // error messages without re-issuing the call.
+    last_body_len.* = response.body_len;
+    @memcpy(last_body_buf[0..response.body_len], response.body_buf[0..response.body_len]);
+    last_status.* = response.status;
+    return .{ .status = response.status, .body = last_body_buf[0..response.body_len] };
 }
 
 test "retryClassifyHttp success bucket covers 200..299 except 207" {

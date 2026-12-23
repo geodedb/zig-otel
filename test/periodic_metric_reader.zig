@@ -4,8 +4,8 @@
 // GAP-PERIODIC-METRIC-READER (#29) regression coverage.
 //
 // Pins:
-//   1. Interval-driven export — a 50ms reader observed for 350ms must
-//      see ≥3 collect cycles arrive at the exporter.
+//   1. Interval-driven export — without any flush, collect cycles keep
+//      arriving at the exporter.
 //   2. Force-flush — synchronous trigger, exporter sees the request
 //      land before the call returns.
 //   3. Shutdown promptness — `shutdown()` returns in <100ms even when
@@ -17,6 +17,7 @@
 //      end-to-end).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const otel = @import("otel");
 
 const sdk_metrics = otel.sdk.metrics;
@@ -36,6 +37,9 @@ const in_memory = otel.exporters.in_memory;
 const CountingExporter = struct {
     cycles: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     last_int_value: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    /// Set when `cycles` reaches this number.
+    awaited_cycles: u32 = 3,
+    awaited_seen: std.Io.Event = .unset,
 
     pub fn metricExporter(self: *CountingExporter) exp.MetricExporter {
         return .{
@@ -48,7 +52,8 @@ const CountingExporter = struct {
 
     fn expFn(ctx: ?*anyopaque, items: []const exp.MetricData) anyerror!exp.SpanExportResult {
         const self: *CountingExporter = @ptrCast(@alignCast(ctx.?));
-        _ = self.cycles.fetchAdd(1, .acq_rel);
+        const cycle = self.cycles.fetchAdd(1, .acq_rel) + 1;
+        defer if (cycle == self.awaited_cycles) self.awaited_seen.set(testIo());
         if (items.len > 0 and items[0].points.len > 0) {
             switch (items[0].points[0].value) {
                 .number => |n| switch (n) {
@@ -64,6 +69,10 @@ const CountingExporter = struct {
     fn shutdownFn(_: ?*anyopaque) void {}
     fn forceFlushFn(_: ?*anyopaque, _: u64) anyerror!void {}
 };
+
+fn testIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
 
 // ---- Failing exporter helper (QN-NEW-5) ----
 //
@@ -125,7 +134,7 @@ test "PeriodicMetricReader: forceFlush surfaces export failure (inline)" {
 }
 
 test "PeriodicMetricReader: forceFlush surfaces export failure (threaded)" {
-    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     var resource = try sdk_resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
     var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });
@@ -156,7 +165,7 @@ test "PeriodicMetricReader: forceFlush surfaces export failure (threaded)" {
 // ---- Test 1: interval-driven export ----
 
 test "PeriodicMetricReader: interval drives multiple exports" {
-    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     var resource = try sdk_resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
     var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });
@@ -171,23 +180,22 @@ test "PeriodicMetricReader: interval drives multiple exports" {
         std.testing.allocator,
         &mp,
         ce.metricExporter(),
-        .{ .export_interval_ms = 50, .export_timeout_ms = 1_000 },
+        .{ .export_interval_ms = 5, .export_timeout_ms = 1_000 },
     );
     defer reader.deinit();
 
     try reader.start();
-    // 350ms / 50ms = ~7 cycles expected; assert ≥3 to leave generous
-    // margin for slow CI machines.
-    otel.internal.clock.sleepNs(350 * std.time.ns_per_ms);
-    reader.shutdown();
-
-    try std.testing.expect(ce.cycles.load(.acquire) >= 3);
+    // Wait for the third export itself instead of counting what arrived in
+    // a fixed time, which depends on how busy the machine is. Nothing calls
+    // forceFlush, and shutdown (which exports once more) comes later, so
+    // only the interval can get there. The limit bounds a broken reader.
+    try ce.awaited_seen.waitTimeout(testIo(), .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } });
 }
 
 // ---- Test 2: force-flush synchronously runs a cycle ----
 
 test "PeriodicMetricReader: forceFlush runs a cycle synchronously" {
-    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     var resource = try sdk_resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
     var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });
@@ -218,7 +226,7 @@ test "PeriodicMetricReader: forceFlush runs a cycle synchronously" {
 // ---- Test 3: prompt shutdown ----
 
 test "PeriodicMetricReader: shutdown is prompt even with long interval" {
-    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     var resource = try sdk_resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
     var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });
@@ -262,7 +270,7 @@ fn obsCb(user_ctx: ?*anyopaque, observer: api_metrics.Observer) anyerror!void {
 }
 
 test "PeriodicMetricReader: observable counter exported on cycle" {
-    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     var resource = try sdk_resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
     var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });
@@ -330,7 +338,7 @@ test "PeriodicMetricReader: forceFlush before start runs inline" {
 // ---- Test 6: lifecycle uses in-memory exporter for end-to-end shape ----
 
 test "PeriodicMetricReader: in-memory exporter receives metrics" {
-    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     var resource = try sdk_resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
     var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });
@@ -386,4 +394,153 @@ test "PeriodicMetricReader: idempotent shutdown" {
     );
     reader.shutdown();
     reader.shutdown(); // double-shutdown is a no-op.
+}
+
+test "PeriodicMetricReader: a failed start can be repeated" {
+    // Without libc the stack is mapped directly, so an impossible size makes
+    // the thread fail to start.
+    if (builtin.os.tag != .linux or builtin.link_libc or builtin.single_threaded) return error.SkipZigTest;
+    var mp = try otel.sdk.metrics.MeterProvider.init(std.testing.allocator, .{});
+    defer mp.deinit();
+    const counter = try mp.meter(.{ .name = "restart" }).counter(.{ .name = "work", .kind = .counter });
+    counter.add(1, &.{});
+    var ce: CountingExporter = .{};
+    var reader = try otel.sdk.periodic_metric_reader.PeriodicMetricReader.init(
+        std.testing.allocator,
+        &mp,
+        ce.metricExporter(),
+        .{ .export_interval_ms = 5 },
+    );
+    defer reader.deinit();
+
+    reader.stack_size = 1 << 47;
+    try std.testing.expect(std.meta.isError(reader.start()));
+    reader.stack_size = std.Thread.SpawnConfig.default_stack_size;
+    try reader.start();
+    try ce.awaited_seen.waitTimeout(testIo(), .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } });
+}
+
+/// Its first export runs into a timeout, but only once shutdown has begun.
+const TimingOutExporter = struct {
+    reader: *otel.sdk.periodic_metric_reader.PeriodicMetricReader = undefined,
+    entered: std.Io.Event = .unset,
+    calls: std.atomic.Value(u32) = .init(0),
+
+    fn metricExporter(self: *TimingOutExporter) exp.MetricExporter {
+        return .{
+            .ctx = self,
+            .exportFn = exportMetrics,
+            .shutdownFn = CountingExporter.shutdownFn,
+            .forceFlushFn = CountingExporter.forceFlushFn,
+        };
+    }
+
+    fn exportMetrics(ctx: ?*anyopaque, _: []const exp.MetricData) anyerror!exp.SpanExportResult {
+        const self: *TimingOutExporter = @ptrCast(@alignCast(ctx.?));
+        if (self.calls.fetchAdd(1, .acq_rel) > 0) return .success;
+        self.entered.set(testIo());
+        while (!self.reader.shutdown_requested.load(.acquire)) {
+            try std.Io.sleep(testIo(), .fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+};
+
+test "PeriodicMetricReader: shutdown does not wait again for a collector that does not answer" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var mp = try otel.sdk.metrics.MeterProvider.init(std.testing.allocator, .{});
+    defer mp.deinit();
+    const counter = try mp.meter(.{ .name = "slow" }).counter(.{ .name = "work", .kind = .counter });
+    counter.add(1, &.{});
+    var exporter: TimingOutExporter = .{};
+    var reader = try otel.sdk.periodic_metric_reader.PeriodicMetricReader.init(
+        std.testing.allocator,
+        &mp,
+        exporter.metricExporter(),
+        .{ .export_interval_ms = 1 },
+    );
+    defer reader.deinit();
+    exporter.reader = &reader;
+    try reader.start();
+    exporter.entered.waitUncancelable(testIo());
+    reader.shutdown();
+    try std.testing.expectEqual(1, exporter.calls.load(.acquire));
+}
+
+/// Waits in its first export until shutdown limits it, and then either uses
+/// up that limit or succeeds.
+const SlowExporter = struct {
+    times_out: bool,
+    calls: u32 = 0,
+    entered: std.Io.Event = .unset,
+    left_after_first_ns: u64 = 0,
+    left_at_last_ns: u64 = 0,
+
+    fn metricExporter(self: *SlowExporter) exp.MetricExporter {
+        return .{ .ctx = self, .exportFn = expFn, .shutdownFn = shutdownFn, .forceFlushFn = forceFlushFn };
+    }
+
+    // Never on two threads at once.
+    fn expFn(ctx: ?*anyopaque, _: []const exp.MetricData) anyerror!exp.SpanExportResult {
+        const time_limit = otel.internal.time_limit;
+        const self: *SlowExporter = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        if (self.calls > 1) {
+            self.left_at_last_ns = time_limit.remainingNs(time_limit.current());
+            return .success;
+        }
+        self.entered.set(testIo());
+        const backstop = time_limit.after(20_000);
+        while (time_limit.current() == .none) {
+            if (time_limit.hasPassed(backstop)) return error.NotLimited;
+            _ = time_limit.sleep(std.time.ns_per_ms);
+        }
+        if (self.times_out) {
+            _ = time_limit.sleep(20 * std.time.ns_per_s);
+            return error.Timeout;
+        }
+        _ = time_limit.sleep(50 * std.time.ns_per_ms);
+        self.left_after_first_ns = time_limit.remainingNs(time_limit.current());
+        return .success;
+    }
+
+    fn shutdownFn(_: ?*anyopaque) void {}
+    fn forceFlushFn(_: ?*anyopaque, _: u64) anyerror!void {}
+};
+
+fn shutdownDuringExport(exporter: *SlowExporter, timeout_ms: ?u64) !?anyerror {
+    var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{});
+    defer mp.deinit();
+    const counter = try mp.meter(.{ .name = "slow" }).counter(.{ .name = "work", .kind = .counter });
+    counter.add(1, &.{});
+    var reader = try periodic_reader.PeriodicMetricReader.init(
+        std.testing.allocator,
+        &mp,
+        exporter.metricExporter(),
+        .{ .export_interval_ms = 5 },
+    );
+    defer reader.deinit();
+    try reader.start();
+    exporter.entered.waitUncancelable(testIo());
+    const scope = if (timeout_ms) |ms| otel.internal.time_limit.start(ms) else null;
+    defer if (scope) |s| s.end();
+    reader.shutdown();
+    return reader.last_export_error;
+}
+
+test "PeriodicMetricReader: shutdown brings forward the end of a running export" {
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
+    var exporter: SlowExporter = .{ .times_out = true };
+    try std.testing.expectEqual(@as(?anyerror, error.Timeout), try shutdownDuringExport(&exporter, 100));
+    // The collector does not answer, so there is no second try.
+    try std.testing.expectEqual(1, exporter.calls);
+}
+
+test "PeriodicMetricReader: the last export does not pay for the one before" {
+    if (@import("build_options").otel_disabled or builtin.single_threaded) return error.SkipZigTest;
+    var exporter: SlowExporter = .{ .times_out = false };
+    try std.testing.expectEqual(null, try shutdownDuringExport(&exporter, null));
+    try std.testing.expectEqual(2, exporter.calls);
+    try std.testing.expect(exporter.left_after_first_ns > 0);
+    try std.testing.expect(exporter.left_at_last_ns > exporter.left_after_first_ns);
 }

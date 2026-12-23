@@ -293,10 +293,7 @@ test "MeterProvider.initFromConfig stores factory exporter on default_exporter" 
 
     var mp = try otel.sdk.metrics.MeterProvider.initFromConfig(std.testing.allocator, &cfg);
     defer mp.deinit();
-    // The reader pipeline (#29) hasn't landed yet — stash the typed
-    // handle on `config.default_exporter` so the upcoming periodic
-    // reader can pick it up. Pin the contract here so Stage G doesn't
-    // accidentally rename or drop the field.
+    // Callers that attach their own reader find the exporter here.
     try std.testing.expect(mp.config.default_exporter != null);
     try std.testing.expect(mp.owned_exporter != null);
 }

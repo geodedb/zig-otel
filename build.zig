@@ -274,6 +274,13 @@ pub fn build(b: *std.Build) void {
         // exporter dispatch, plus *Provider.initFromConfig helpers and
         // factory lifecycle (deinit frees backing allocations).
         "test/exporter_factory.zig",
+        // ENG-8138: resolved settings (sampler, resource, metric interval,
+        // code overrides) take effect in the providers' exported output.
+        "test/config_applied.zig",
+        // ENG-8138: precedence of code, YAML and environment.
+        "test/config_precedence.zig",
+        // ENG-8138: limits of forceFlush and shutdown.
+        "test/time_limits.zig",
         // GAP-OBSERVABLE-INSTRUMENTS (#30): asynchronous Counter /
         // UpDownCounter / Gauge — callback registration, multi-callback
         // ordering, idempotent unregister, cumulative semantics.

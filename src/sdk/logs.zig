@@ -5,10 +5,12 @@
 // correlation. Records flow Logger -> LogProcessor -> LogExporter.
 
 const std = @import("std");
+const time_limit = @import("../internal/time_limit.zig");
 const logs_api = @import("../api/logs.zig");
 const trace_api = @import("../api/trace.zig");
 const ctx_mod = @import("../api/context.zig");
-const Resource = @import("resource.zig").Resource;
+const resource_mod = @import("resource.zig");
+const Resource = resource_mod.Resource;
 const exp = @import("export.zig");
 const config_mod = @import("config.zig");
 const exporter_factory = @import("exporter_factory.zig");
@@ -86,11 +88,13 @@ pub const LoggerProvider = struct {
         if (config.resource) |r| {
             resource_ptr = r;
         } else {
-            const owned = try allocator.create(Resource);
-            owned.* = try @import("resource.zig").defaultResource(allocator);
-            resource_ptr = owned;
+            resource_ptr = try resource_mod.createDefault(allocator);
             owns = true;
         }
+        errdefer if (owns) {
+            resource_ptr.deinit();
+            allocator.destroy(resource_ptr);
+        };
         var self: LoggerProvider = .{
             .allocator = allocator,
             .config = config,
@@ -104,6 +108,7 @@ pub const LoggerProvider = struct {
             self.processors = owned;
         } else if (config.default_exporter) |exporter| {
             const lp = try allocator.create(SimpleLogProcessor);
+            errdefer allocator.destroy(lp);
             lp.* = SimpleLogProcessor.init(allocator, exporter, resource_ptr);
             self.default_processor = lp;
             const owned = try allocator.alloc(exp.LogProcessor, 1);
@@ -116,7 +121,11 @@ pub const LoggerProvider = struct {
     }
 
     pub fn deinit(self: *LoggerProvider) void {
-        for (self.processors) |p| p.shutdown();
+        {
+            const scope = time_limit.start(time_limit.shutdown_timeout_ms);
+            defer scope.end();
+            for (self.processors) |p| p.shutdown();
+        }
         self.allocator.free(self.processors);
         if (self.default_processor) |lp| self.allocator.destroy(lp);
         // Free the factory-allocated exporter LAST so processors can
@@ -142,22 +151,40 @@ pub const LoggerProvider = struct {
     /// processors and emits become a runtime no-op (matches the
     /// behaviour of leaving `default_exporter = null` on a manual
     /// `init` call).
+    ///
+    /// The resource comes from `cfg.service_name` and
+    /// `cfg.resource_attributes` on top of the SDK defaults. Records are
+    /// exported one by one; there is no batch processor, so `OTEL_BLRP_*`
+    /// is not supported. `cfg` may be freed before the provider.
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Config) !LoggerProvider {
         var owned = try exporter_factory.logExporterFromConfig(allocator, cfg);
         errdefer if (owned) |*o| o.deinit();
+        const resource = try resource_mod.createFromSettings(allocator, cfg.service_name, cfg.resource_attributes, cfg.resourceAttributesEncoding());
+        errdefer {
+            resource.deinit();
+            allocator.destroy(resource);
+        }
 
         const logs_cfg: LogsConfig = .{
+            .resource = resource,
             .default_exporter = if (owned) |o| o.exporter else null,
             .disabled = cfg.disabled,
         };
         var self = try init(allocator, logs_cfg);
         self.owned_exporter = owned;
         owned = null;
+        self.owns_resource = true;
         return self;
     }
 
     pub fn forceFlush(self: *LoggerProvider, timeout_ms: u64) !void {
-        for (self.processors) |p| try p.forceFlush(timeout_ms);
+        const scope = time_limit.start(timeout_ms);
+        defer scope.end();
+        var failure: ?anyerror = null;
+        for (self.processors) |p| p.forceFlush(time_limit.remainingMs(time_limit.current())) catch |err| {
+            failure = failure orelse err;
+        };
+        if (failure) |err| return err;
     }
 
     pub fn logger(self: *LoggerProvider, scope: trace_api.InstrumentationScope) logs_api.Logger {

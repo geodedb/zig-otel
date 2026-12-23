@@ -141,6 +141,7 @@ pub const internal = struct {
     pub const clock = @import("internal/clock.zig");
     pub const id = @import("internal/id.zig");
     pub const redact = @import("internal/redact.zig");
+    pub const time_limit = @import("internal/time_limit.zig");
     pub const ring_buffer = @import("internal/ring_buffer.zig");
     pub const json_codec = @import("internal/json_codec.zig");
 };

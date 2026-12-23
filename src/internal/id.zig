@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fork_token = @import("fork_token.zig");
 
 pub const trace_id_bytes: usize = 16;
 pub const span_id_bytes: usize = 8;
@@ -124,31 +125,101 @@ pub const IdGenerator = struct {
     }
 };
 
-/// Backed by `std.Random.DefaultPrng` for cheap, non-crypto IDs. Callers who
-/// need crypto-quality randomness should plug in their own generator.
+/// Cheap, non-crypto IDs. Callers who need crypto-quality randomness should
+/// plug in their own generator.
+///
+/// One generator may be shared by any number of threads: each ID is a keyed
+/// mix (SplitMix64) of an atomic counter, so no two draws can see the same
+/// state. All span IDs of one generator are distinct, not just probably.
+/// After `fork` parent and child continue with different IDs.
 pub const Random = struct {
     // fips-exempt: non-security — trace/span ID generation; W3C correlation IDs,
     // not secrets or keys (see doc-comment above).
-    prng: std.Random.DefaultPrng,
+    start: u64,
+    key: u64,
+    /// The process that created the generator, see `fork_token`.
+    origin: usize,
+    /// Alone on its cache line, because every draw also reads the fields above.
+    counter: Counter align(std.atomic.cache_line) = .{},
 
+    /// Deterministic: within one thread, the same seed gives the same IDs.
     pub fn init(seed: u64) Random {
-        // fips-exempt: non-security — trace/span ID PRNG (see field above).
-        return .{ .prng = std.Random.DefaultPrng.init(seed) };
+        const start = mix64(seed);
+        // Not `mix64(start)`: that is the first position in `next`, and the
+        // two would cancel out.
+        return .{ .start = start, .key = mix64(~start), .origin = fork_token.current() };
     }
 
-    /// GAP-SEC-H-5: seed the PRNG from the OS CSPRNG so that providers, in
-    /// one process or in several, do not produce the same trace ID stream.
-    /// See `csprngU64` for what happens when the OS source fails.
-    /// Use this in production; `init(seed)` remains for tests
-    /// that need a deterministic sequence.
+    /// GAP-SEC-H-5: 128 bits from the OS CSPRNG, so that generators repeat
+    /// each other's IDs only by chance, in one process or in several. Use
+    /// this in production.
+    ///
+    /// Not covered: a weaker seed when the OS source fails (see
+    /// `csprngU64`), copies of this struct, and copies of a whole process
+    /// other than by `fork` on Linux, macOS and the BSDs, such as restored
+    /// snapshots of virtual machines or Cygwin's `fork` on Windows. Those
+    /// continue with the same IDs.
     pub fn initFromCsprng() Random {
-        // fips-exempt: non-security — trace/span ID PRNG seeded from OS CSPRNG for
-        // cross-provider uniqueness (GAP-SEC-H-5); IDs are correlators, not secrets.
-        return .{ .prng = std.Random.DefaultPrng.init(csprngU64()) };
+        return .{ .start = csprngU64(), .key = csprngU64(), .origin = fork_token.current() };
     }
 
     pub fn generator(self: *Random) IdGenerator {
         return .{ .ctx = self, .nextTraceIdFn = randomTraceId, .nextSpanIdFn = randomSpanId };
+    }
+
+    /// The same values as a `std.Random`, also safe to share.
+    pub fn random(self: *Random) std.Random {
+        return .init(self, fill);
+    }
+
+    fn fill(self: *Random, buf: []u8) void {
+        var rest = buf;
+        while (rest.len > 0) {
+            const bytes: [8]u8 = @bitCast(std.mem.nativeToLittle(u64, self.next()[0]));
+            const len = @min(rest.len, bytes.len);
+            @memcpy(rest[0..len], bytes[0..len]);
+            rest = rest[len..];
+        }
+    }
+
+    /// Two words that belong to one step of the counter. The first is a
+    /// bijection of the counter and therefore never repeats.
+    fn next(self: *Random) [2]u64 {
+        const position = mix64(self.start +% self.counter.next());
+        const process = fork_token.current();
+        const key = if (process == self.origin) self.key else self.key ^ mix64(self.origin ^ process);
+        return .{ mix64(position ^ key), mix64(position ^ ~key) };
+    }
+};
+
+const Counter = if (@bitSizeOf(usize) >= 64) WideCounter else SplitCounter;
+
+const WideCounter = struct {
+    value: std.atomic.Value(u64) = .init(0),
+
+    fn next(self: *WideCounter) u64 {
+        return self.value.fetchAdd(1, .monotonic);
+    }
+};
+
+/// Counts to 2^63 on systems that have only 32-bit atomics. Not a lock: one
+/// that another thread holds during `fork` would stay locked in the child.
+///
+/// `halves` counts how often `low` has entered a new half of its range. It
+/// lags behind `low` for a moment, but the half that `low` is in tells
+/// whether to round up or down, so the lag does no harm.
+const SplitCounter = struct {
+    low: std.atomic.Value(u32) = .init(1),
+    halves: std.atomic.Value(u32) = .init(0),
+
+    const half = 1 << 31;
+
+    fn next(self: *SplitCounter) u64 {
+        const low = self.low.fetchAdd(1, .monotonic);
+        if (low % half == 0) _ = self.halves.fetchAdd(1, .monotonic);
+        const halves = self.halves.load(.monotonic);
+        const high = if (low < half) (halves +% 1) / 2 else halves / 2;
+        return @as(u64, high) << 32 | low;
     }
 };
 
@@ -273,21 +344,13 @@ fn fallbackSeed() u64 {
     const call = fallback_calls.fetchAdd(1, .monotonic);
     const inputs = [_]u64{
         @import("clock.zig").unixNanoNow(),
-        processId(),
+        fork_token.processId(),
         @intFromPtr(&call),
         call,
     };
     var seed: u64 = 0;
     for (inputs) |input| seed = mix64(seed ^ input);
     return seed;
-}
-
-fn processId() u64 {
-    return switch (builtin.os.tag) {
-        .linux => @intCast(std.os.linux.getpid()),
-        .windows => std.os.windows.GetCurrentProcessId(),
-        else => if (has_arc4random) @intCast(std.c.getpid()) else 0,
-    };
 }
 
 /// The SplitMix64 step: a bijection, so different inputs stay different.
@@ -302,7 +365,9 @@ fn randomTraceId(ctx: ?*anyopaque) TraceId {
     const self: *Random = @ptrCast(@alignCast(ctx.?));
     var t: TraceId = undefined;
     while (true) {
-        self.prng.random().bytes(&t.bytes);
+        const words = self.next();
+        std.mem.writeInt(u64, t.bytes[0..8], words[0], .little);
+        std.mem.writeInt(u64, t.bytes[8..16], words[1], .little);
         if (t.isValid()) return t;
     }
 }
@@ -311,12 +376,13 @@ fn randomSpanId(ctx: ?*anyopaque) SpanId {
     const self: *Random = @ptrCast(@alignCast(ctx.?));
     var s: SpanId = undefined;
     while (true) {
-        self.prng.random().bytes(&s.bytes);
+        std.mem.writeInt(u64, &s.bytes, self.next()[0], .little);
         if (s.isValid()) return s;
     }
 }
 
 /// Returns a fixed sequence of pre-canned IDs. Useful for golden tests.
+/// Threads may share it; which of them gets which ID is then undefined.
 pub const Sequence = struct {
     trace_ids: []const TraceId,
     span_ids: []const SpanId,
@@ -335,17 +401,13 @@ pub const Sequence = struct {
 fn sequenceTrace(ctx: ?*anyopaque) TraceId {
     const self: *Sequence = @ptrCast(@alignCast(ctx.?));
     if (self.trace_ids.len == 0) return .invalid;
-    const id = self.trace_ids[self.trace_idx % self.trace_ids.len];
-    self.trace_idx +%= 1;
-    return id;
+    return self.trace_ids[@atomicRmw(usize, &self.trace_idx, .Add, 1, .monotonic) % self.trace_ids.len];
 }
 
 fn sequenceSpan(ctx: ?*anyopaque) SpanId {
     const self: *Sequence = @ptrCast(@alignCast(ctx.?));
     if (self.span_ids.len == 0) return .invalid;
-    const id = self.span_ids[self.span_idx % self.span_ids.len];
-    self.span_idx +%= 1;
-    return id;
+    return self.span_ids[@atomicRmw(usize, &self.span_idx, .Add, 1, .monotonic) % self.span_ids.len];
 }
 
 test "trace id hex roundtrip" {
@@ -388,6 +450,23 @@ test "sequence generator yields preset IDs" {
     try std.testing.expectEqualSlices(u8, &.{ 16, 17, 18, 19, 20, 21, 22, 23 }, s.bytes[0..]);
 }
 
+test "the 32-bit counter does not repeat when its low word wraps" {
+    // Start just before the middle and just before the end of the range.
+    for ([_]u32{ SplitCounter.half - 2, std.math.maxInt(u32) - 1 }, 0..) |low, halves| {
+        var counter: SplitCounter = .{ .low = .init(low), .halves = .init(@intCast(halves)) };
+        for (0..4) |i| try std.testing.expectEqual(@as(u64, low) + i, counter.next());
+    }
+}
+
+test "the 32-bit counter tolerates a late update of its high word" {
+    const half: u32 = SplitCounter.half;
+    // `low` entered the next half, but `halves` still has the old value.
+    var middle: SplitCounter = .{ .low = .init(half + 5), .halves = .init(0) };
+    try std.testing.expectEqual(@as(u64, half) + 5, middle.next());
+    var wrapped: SplitCounter = .{ .low = .init(5), .halves = .init(1) };
+    try std.testing.expectEqual((@as(u64, 1) << 32) + 5, wrapped.next());
+}
+
 test "a failing random source gives distinct seeds, not a constant" {
     const failing = struct {
         fn fill(_: []u8) EntropyError!void {
@@ -401,7 +480,7 @@ test "a failing random source gives distinct seeds, not a constant" {
     const first = seedFrom(failing.fill);
     const second = seedFrom(failing.fill);
     try std.testing.expect(first != second);
-    try std.testing.expect(processId() != 0);
+    try std.testing.expect(fork_token.processId() != 0);
 }
 
 test "fips-exempt annotation present on trace/span-id PRNG site" {

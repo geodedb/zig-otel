@@ -47,6 +47,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stack address and a counter, and a warning is logged once. Before, the
   process ID was never included, and on Linux with libc a failed `getrandom`
   passed for success, leaving the seed undefined (ENG-8142).
+- Threads that share a tracer provider no longer create duplicate trace and
+  span IDs, and exporters that share a backoff generator no longer race on it.
+  `internal.id.Random` now mixes an atomic counter instead of advancing
+  `std.Random.DefaultPrng`, so `Random.init(seed)` stays reproducible but gives
+  other IDs than before (ENG-8165).
+- Parent and child no longer create the same IDs after `fork` on Linux, macOS
+  and the BSDs. Restored snapshots of a virtual machine and Cygwin's `fork` on
+  Windows still repeat them (ENG-8165).
 
 ## [0.1.32] - 2026-12-21
 

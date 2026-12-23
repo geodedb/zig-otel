@@ -654,9 +654,10 @@ pub const RetryPolicy = struct {
 };
 
 /// Returns the next backoff delay in nanoseconds, applying full jitter.
-/// `attempt` starts at 0.
+/// `attempt` starts at 0. `prng` points to anything with a `random()` method,
+/// such as `std.Random.DefaultPrng` or the thread-safe generator in `id.zig`.
 // fips-exempt: non-security — full-jitter retry backoff randomness; not a secret.
-pub fn nextBackoff(policy: RetryPolicy, attempt: u32, prng: *std.Random.DefaultPrng) u64 {
+pub fn nextBackoff(policy: RetryPolicy, attempt: u32, prng: anytype) u64 {
     var delay_ms = policy.initial_backoff_ms;
     var i: u32 = 0;
     while (i < attempt) : (i += 1) {
@@ -683,7 +684,7 @@ pub const RetryState = struct {
     /// exhausted (in which case the caller should return
     /// `error.RetryExhausted`). Does not sleep on the exhaustion path.
     // fips-exempt: non-security — retry-backoff jitter (see nextBackoff).
-    pub fn shouldRetry(self: *RetryState, prng: *std.Random.DefaultPrng) bool {
+    pub fn shouldRetry(self: *RetryState, prng: anytype) bool {
         self.attempt += 1;
         const backoff_ns = nextBackoff(self.policy, self.attempt, prng);
         self.elapsed_ms += backoff_ns / std.time.ns_per_ms;

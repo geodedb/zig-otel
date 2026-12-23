@@ -19,10 +19,10 @@ no behavior.
 
 | File:Line | Primitive | Use | Why non-security (exempt) |
 |-----------|-----------|-----|---------------------------|
-| `src/internal/id.zig:132,136,147` | `std.Random.DefaultPrng` | W3C trace/span ID generation (incl. CSPRNG-seeded variant for cross-provider uniqueness, GAP-SEC-H-5) | Correlation identifiers; not secrets or keys |
-| `src/exporters/otlp_http/exporter.zig:49,91` | `std.Random.DefaultPrng` | Exporter-local ID / backoff-jitter PRNG | Not a secret |
-| `src/exporters/otlp_grpc.zig:37,74` | `std.Random.DefaultPrng` | Exporter-local ID / backoff-jitter PRNG | Not a secret |
-| `src/sdk/export.zig:658,684` | `std.Random.DefaultPrng` (params) | Full-jitter retry backoff randomness | Liveness/backoff; not a secret |
+| `src/internal/id.zig` (`Random`, `mix64`) | SplitMix64 mix of an atomic counter, own code | W3C trace/span ID generation (incl. CSPRNG-seeded variant for cross-provider uniqueness, GAP-SEC-H-5) | Correlation identifiers; not secrets or keys |
+| `src/exporters/otlp_http/exporter.zig` (`prng`) | `Random` of `src/internal/id.zig` | Exporter-local ID / backoff-jitter PRNG | Not a secret |
+| `src/exporters/otlp_grpc.zig` (`prng`) | `Random` of `src/internal/id.zig` | Exporter-local ID / backoff-jitter PRNG | Not a secret |
+| `src/sdk/export.zig` (`nextBackoff`, `shouldRetry`) | `std.Random` interface (params) | Full-jitter retry backoff randomness | Liveness/backoff; not a secret |
 | `src/sdk/metrics.zig:478,489` | `std.hash.Wyhash` | Attribute-set hashmap key for metric aggregation | Lookup key; not a secret |
 | `src/exporters/otlp_http/encode_proto.zig:64,80` | `std.hash.Wyhash` | OTLP instrumentation-scope hashmap key | Lookup key; not a secret |
 | `src/exporters/otlp_http/encode_json.zig:54` | `std.hash.Wyhash` | OTLP instrumentation-scope hashmap key | Lookup key; not a secret |

@@ -47,7 +47,7 @@ pub const OtlpHttpExporter = struct {
     /// the function pointer is dispatched directly.
     io: ?std.Io = null,
     // fips-exempt: non-security — exporter-local ID/jitter PRNG; not a secret.
-    prng: std.Random.DefaultPrng,
+    prng: id_mod.Random,
     closed: bool = false,
     /// GAP-SEC-M-6: the response-body buffer is now read-only via the
     /// `lastResponseBody`/`lastResponseStatus` accessors. The fields
@@ -90,7 +90,7 @@ pub const OtlpHttpExporter = struct {
             // GAP-SEC-L-5: seed jitter PRNG from CSPRNG so two
             // exporter instances don't share a backoff schedule.
             // fips-exempt: non-security — exporter PRNG (see field above).
-            .prng = std.Random.DefaultPrng.init(id_mod.csprngU64()),
+            .prng = id_mod.Random.initFromCsprng(),
         };
     }
 

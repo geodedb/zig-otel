@@ -314,7 +314,9 @@ const SilentServer = struct {
 
 /// Wait until no request refers to `overdue` any more.
 fn expectAllEnded(overdue: *Overdue) !void {
-    const limit = time_limit.after(120_000);
+    // Shorter than a build waits for a test, so that a request that does not
+    // end is a failure and not a hang.
+    const limit = time_limit.after(30_000);
     while (overdue.references.load(.acquire) > 1) {
         try std.testing.expect(!time_limit.hasPassed(limit));
         try std.Io.sleep(sync.io(), .fromMilliseconds(1), .awake);

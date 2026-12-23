@@ -86,8 +86,16 @@ test "BatchSpanProcessor periodic timer drains under-batch queue" {
     // forceFlush — the assertion is that the timer drained on its
     // own. Use a small budget so the test stays fast.
     var spins: u32 = 0;
-    while (rec.spans.items.len < 5 and spins < 50) : (spins += 1) {
+    while (recorded(bsp, &rec) < 5 and spins < 50) : (spins += 1) {
         otel.internal.clock.sleepNs(20 * std.time.ns_per_ms);
     }
-    try std.testing.expectEqual(@as(usize, 5), rec.spans.items.len);
+    try std.testing.expectEqual(@as(usize, 5), recorded(bsp, &rec));
+}
+
+/// The timer's worker may be adding to the recorder, so not without the mutex
+/// that is held during an export.
+fn recorded(bsp: *otel.sdk.exporter.BatchSpanProcessor, rec: *const otel.exporters.in_memory.Recorder) usize {
+    bsp.export_mutex.lock();
+    defer bsp.export_mutex.unlock();
+    return rec.spans.items.len;
 }

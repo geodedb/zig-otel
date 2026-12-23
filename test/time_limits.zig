@@ -235,7 +235,9 @@ test "shutdown leaves no span in a processor of the caller" {
         tp.shutdown();
         try std.testing.expectEqual(0, bsp.queue.items.len);
         try std.testing.expectEqual(3, bsp.dropped);
-        // Nobody would export this one.
+        // Nobody would export this one. It would stay in the queue, which is
+        // not full, if it were accepted.
+        bsp.options.max_export_batch_size = 100;
         try endSpans(&tp, 1);
         try std.testing.expectEqual(0, bsp.queue.items.len);
         try std.testing.expectEqual(4, bsp.dropped);

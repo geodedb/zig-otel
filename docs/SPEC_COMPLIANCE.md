@@ -97,7 +97,7 @@ What `initFromConfig` does with each resolved setting. Tests are in
 | `OTEL_EXPORTER_OTLP_ENDPOINT` and per-signal endpoints | `*.otlp.endpoint` | Base URL; the signal path is always appended |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `*.otlp.protocol` | `http/protobuf` and `http/json`. `grpc` is **not supported** here: a warning is logged and `http/protobuf` is sent. The `http/json` body for **traces is not valid OTLP** and has no resource; use `http/protobuf` |
 | `OTEL_EXPORTER_OTLP_HEADERS` | `*.otlp.headers` | Sent with OTLP/HTTP |
-| `OTEL_EXPORTER_OTLP_TIMEOUT` | `*.otlp.timeout_ms` | Limits each OTLP/HTTP export with its retries, from name lookup to response; zero means the default (`src/exporters/otlp_http/deadline.zig`). Single-threaded builds cannot enforce it, so exporters built from configuration do not send there. Passed to a custom HTTP transport |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `*.otlp.timeout_ms` | Limits each OTLP/HTTP export with its retries and the pauses between them, from name lookup to response; zero means the default (`src/exporters/otlp_http/deadline.zig`). Single-threaded builds cannot enforce it, so exporters built from configuration do not send there. A custom HTTP transport is passed the time left |
 | (code only) | `*.otlp.compression` | gzip for OTLP/HTTP (`test/otlp_compression.zig`) |
 | `OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | `bsp` | Applied. Zero means the default; a batch larger than the queue is reduced to it |
 | `OTEL_BSP_SCHEDULE_DELAY` | `bsp.schedule_delay_ms` | Only with `-Dotel_use_devnw_pool=true`. Other builds export when a batch is full, on `forceFlush` and on `deinit` |
@@ -117,10 +117,14 @@ until the system gives up. An exporter with 16 such threads warns once, and
 drops telemetry without trying to send it until one of them ends. The limit is
 separate for each exporter, so a broken trace endpoint does not stop logs.
 
-`forceFlush(timeout_ms)` limits all exports of a provider together. Shutdown
-takes up to 5 seconds, plus what is left of the timeout of an export already
-running, and does not repeat an export that timed out
-(`test/time_limits.zig`).
+`forceFlush(timeout_ms)` limits all exports of a provider together and returns
+the error of one that failed. Shutdown takes up to 5 seconds, including an
+export already running, and does not repeat one that timed out; the metric
+reader gives its last export another 5 seconds after a running one. What could
+not be exported is dropped with one warning (`test/time_limits.zig`,
+`test/periodic_metric_reader.zig`). These limits hold for OTLP/HTTP. Shutdown
+waits for other exporters, also for OTLP/gRPC, which only skips retries that no
+longer fit.
 
 Not read at all: attribute, span, event, link and log record limits
 (`OTEL_ATTRIBUTE_*`, `OTEL_SPAN_*`, `OTEL_EVENT_*`, `OTEL_LINK_*`,

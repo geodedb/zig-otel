@@ -18,8 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `parentbased_traceidratio`, `Config.propagator_list`,
   `Config.effectiveMetricReader`, `MetricProviderConfig.exporter_configured`
   and `sdk.resource.fromSettings` (ENG-8138).
-- `Config.explicit` lists settings in code that win over the environment and
-  YAML although they equal their default (ENG-8138).
+- `Config.explicit` is a set of settings in code that win over the environment
+  and YAML although they equal their default (ENG-8138).
 - `MetricReaderConfig.interval_configured`, set when an export interval was
   configured, and `PeriodicMetricReader.stack_size` for the reader's thread
   (ENG-8138).
@@ -50,7 +50,9 @@ one more resource attribute, `service.name`.
   collector can delay a log record, flush or `deinit` by up to
   `OTEL_EXPORTER_OTLP_TIMEOUT` (default 10 seconds) per export.
 - OTLP/HTTP exports end after `OtlpConfig.timeout_ms`, also for exporters set
-  up in code. The request runs on its own thread and on an `Io` of the SDK;
+  up in code. Attempts that follow a failure, and the pauses before them,
+  count towards it, and a custom transport is passed the time that is left.
+  The request runs on its own thread and on an `Io` of the SDK;
   `OtlpHttpExporter.io` only enables sending. Single-threaded builds have no
   time limit, and exporters built from configuration do not send there.
 - If the lookup of a host name outlasts the timeout, its thread stays until
@@ -61,9 +63,21 @@ one more resource attribute, `service.name`.
   time is up it returns `error.ExportTimeout`, also in builds without
   `-Dotel_use_devnw_pool`, and the spans it did not reach stay queued. A
   timeout of 0 therefore exports nothing.
-- Shutting down a provider takes up to 5 seconds for the remaining telemetry
-  and does not try again after an export that timed out; the rest is dropped.
-  An export that is already running still has its own timeout.
+- `forceFlush` returns the error of an export that failed. Before, it reported
+  success. The other batches, processors and readers still have their turn,
+  except that nothing more is sent after a timeout.
+- Shutting down a tracer provider takes up to 5 seconds, which includes an
+  export that is already running, on any thread. It does not try again after
+  an export that timed out. What is left is dropped and counted in
+  `BatchSpanProcessor.dropped`, and a warning names the number of spans. The
+  metric reader gives a running export 5 seconds, and then as much to its last
+  one. An exporter written by users has to observe the limit itself; shutdown
+  waits for it, because it still uses the spans.
+- `BatchSpanProcessor` drops spans that end after its shutdown. `dropped` also
+  counts the spans of failed exports.
+- Of an OTLP/HTTP response, the SDK reads only the first 1024 bytes, does not
+  ask for compression and closes the connection. A response with a status but
+  an incomplete body counts by its status.
 - Every field of the `Config` passed to `resolve` that differs from its
   default overrides the environment and YAML. Before, the metric and log
   endpoints, protocol, headers, timeouts, batch settings, propagator and log
@@ -81,6 +95,10 @@ one more resource attribute, `service.name`.
 
 ### Fixed
 
+- A collector that broke off or corrupted the body of its response crashed the
+  program in builds with `-Dotel_use_devnw_tls=true` (ENG-8138).
+- A `BatchSpanProcessor` of the caller could use the spans of its provider
+  after the provider was gone (ENG-8138).
 - Exporters built by `sdk.exporter_factory` copy the endpoint and headers.
   Freeing the `Config` before the provider was a use after free (ENG-8138).
 - `OTEL_BSP_MAX_EXPORT_BATCH_SIZE=0` no longer hangs `forceFlush` (ENG-8138).

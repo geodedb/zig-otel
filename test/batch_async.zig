@@ -53,10 +53,14 @@ test "BatchSpanProcessor periodic timer drains under-batch queue" {
     var resource = try otel.sdk.resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
 
-    var rec = otel.exporters.in_memory.Recorder.init(std.testing.allocator);
-    defer rec.deinit();
-
-    const exporter = rec.spanExporter();
+    // Not a `Recorder`: this test looks at the count while the workers export.
+    var exported: std.atomic.Value(usize) = .init(0);
+    const exporter: otel.sdk.exporter.SpanExporter = .{
+        .ctx = &exported,
+        .exportFn = countSpans,
+        .shutdownFn = ignoreShutdown,
+        .forceFlushFn = ignoreFlush,
+    };
     // Batch size 64 with only 5 spans — only the timer can flush
     // these. schedule_delay_ms = 10ms keeps the test under a second
     // even on a busy CI runner.
@@ -86,8 +90,17 @@ test "BatchSpanProcessor periodic timer drains under-batch queue" {
     // forceFlush — the assertion is that the timer drained on its
     // own. Use a small budget so the test stays fast.
     var spins: u32 = 0;
-    while (rec.spans.items.len < 5 and spins < 50) : (spins += 1) {
+    while (exported.load(.acquire) < 5 and spins < 50) : (spins += 1) {
         otel.internal.clock.sleepNs(20 * std.time.ns_per_ms);
     }
-    try std.testing.expectEqual(@as(usize, 5), rec.spans.items.len);
+    try std.testing.expectEqual(@as(usize, 5), exported.load(.acquire));
 }
+
+fn countSpans(ctx: ?*anyopaque, spans: []const otel.sdk.exporter.SpanData) anyerror!otel.sdk.exporter.SpanExportResult {
+    const exported: *std.atomic.Value(usize) = @ptrCast(@alignCast(ctx.?));
+    _ = exported.fetchAdd(spans.len, .release);
+    return .success;
+}
+
+fn ignoreShutdown(_: ?*anyopaque) void {}
+fn ignoreFlush(_: ?*anyopaque, _: u64) anyerror!void {}

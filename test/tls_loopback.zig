@@ -88,3 +88,11 @@ test "OtlpHttpExporter round-trips a span over loopback HTTP" {
     try std.testing.expectEqual(@as(?anyerror, null), server.serverError());
     try std.testing.expect(server.bodyLen() > 0);
 }
+
+test "the loopback server ends without a client" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const server = try helpers.startLoopbackHttps(std.testing.allocator);
+    defer server.destroy();
+    server.join();
+    try std.testing.expectEqual(@as(?anyerror, null), server.serverError());
+}

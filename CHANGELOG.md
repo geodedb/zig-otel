@@ -47,8 +47,6 @@ except that a service name set in `Config` now appears in the resource.
   specification requires, instead of failing `resolve`.
 - `parentbased_always_off` and `parentbased_traceidratio` are no longer
   treated as `parent_based` and `traceidratio`.
-- Resource attributes are percent-decoded. A malformed list is discarded as a
-  whole. This also applies to `sdk.resource.envDetector`.
 
 ### Fixed
 
@@ -62,16 +60,27 @@ except that a service name set in `Config` now appears in the resource.
   (ENG-8138).
 - The YAML loader behind `-Dotel_use_devnw_config=true` reads `service_name`,
   `sampler` and `sampler_arg` like the built-in one (ENG-8138).
-
 - `sdk.config.resolve`, and with it `observability_init.Otel.init` in
   consumers, compiles again on Linux and macOS, with and without libc. It
   used `Environ.Block.global`, which Zig 0.16 has only on Windows and on WASI
   without libc. Where the environment cannot be read it returns
   `error.EnvironmentUnavailable` (ENG-8119).
+- `Context.withBaggage` takes `*const Baggage`, like `withBaggageRef`. The
+  version taking a value never compiled on Zig 0.16; it kept one copy per
+  thread, so a second call changed the first Context (ENG-8119).
+- `OTEL_*` variables set to an empty value count as unset. An empty
+  `OTEL_CONFIG_FILE` or endpoint made `sdk.config.resolve` fail, and an empty
+  exporter disabled export (ENG-8119).
+- `OTEL_RESOURCE_ATTRIBUTES` is percent-decoded. A malformed list, including
+  one with an entry without `=`, is reported and discarded as a whole
+  (ENG-8119).
+- Environment entries without a name or without `=` are skipped instead of
+  causing a panic (ENG-8119).
+- An `OTEL_CONFIG_FILE` of exactly 1 MiB, the documented limit, is accepted
+  (ENG-8119).
 - These public functions no longer compiled on Zig 0.16 and no test called
   them: reading `OTEL_CONFIG_FILE`, `sdk.resource.envDetector`,
-  `instrumentation.runtime.refresh` and `Snapshot.capture`,
-  `Context.withBaggage`, and, on Windows, `sdk.resource.hostDetector` and the
+  `instrumentation.runtime.refresh` and `Snapshot.capture`, and, on Windows, `sdk.resource.hostDetector` and the
   stdout exporter without libc (ENG-8119).
 - `sdk.resource.envDetector` gives `OTEL_SERVICE_NAME` precedence over
   `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, as the spec requires.

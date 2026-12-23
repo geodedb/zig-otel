@@ -194,9 +194,16 @@ defaults. Validation failures are fatal (return `error.InvalidConfig`).
 
 `otel.sdk.config.resolve(allocator, overrides)` reads the live process
 environment. It can do so in any program that links libc, on Windows, and in
-executables started by Zig's own startup code. Elsewhere, such as a Linux
-library built without libc and loaded by a foreign program, it returns
-`error.EnvironmentUnavailable`. Pass the environment in instead:
+executables started by Zig's own startup code. Elsewhere it returns
+`error.EnvironmentUnavailable`: in a Linux library built without libc and loaded
+by a foreign program, in an executable with its own entry point, and after a
+program without libc replaced `std.Options.debug_threaded_io`. With libc, no
+other thread may call `setenv` during `resolve`.
+
+Variables set to an empty value count as unset. `OTEL_RESOURCE_ATTRIBUTES` is
+percent-decoded, and discarded as a whole when any part of it is malformed.
+
+Where `resolve` cannot be used, pass the environment in instead:
 
 ```zig
 pub fn main(init: std.process.Init) !void {

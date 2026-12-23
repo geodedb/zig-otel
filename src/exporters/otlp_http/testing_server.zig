@@ -29,6 +29,8 @@ pub const ScriptedServer = struct {
         reset,
         /// Send more data for as long as the client reads.
         flood,
+        /// Send the response after the first bytes of the request, and close.
+        answer_early,
         /// Send the response itself one byte at a time, and never finish.
         drip,
     };
@@ -66,12 +68,13 @@ pub const ScriptedServer = struct {
         defer stream.close(io);
         var read_buf: [4096]u8 = undefined;
         var reader = stream.reader(io, &read_buf);
-        while (!std.mem.endsWith(u8, reader.interface.buffered(), request_body)) try reader.interface.fillMore();
+        if (self.then == .answer_early) try reader.interface.fillMore();
+        while (self.then != .answer_early and !std.mem.endsWith(u8, reader.interface.buffered(), request_body)) try reader.interface.fillMore();
 
         var writer = stream.writer(io, &.{});
         if (self.then != .drip) try writer.interface.writeAll(self.response);
         switch (self.then) {
-            .close => {},
+            .close, .answer_early => {},
             .hold => self.stopped.waitUncancelable(io),
             .reset => if (builtin.os.tag != .windows) {
                 // Closing then discards unsent data and resets.

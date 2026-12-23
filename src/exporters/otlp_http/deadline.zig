@@ -76,9 +76,7 @@ pub const Response = struct {
     body_len: usize = 0,
     body_failed: bool = false,
 
-    fn readBody(self: *Response, received: *std.http.Client.Response) void {
-        var transfer_buf: [64]u8 = undefined;
-        const reader = received.reader(&transfer_buf);
+    fn readBody(self: *Response, reader: *std.Io.Reader) void {
         var writer: std.Io.Writer = .fixed(&self.body_buf);
         while (writer.end < writer.buffer.len) {
             _ = reader.stream(&writer, .limited(writer.buffer.len - writer.end)) catch |err| {
@@ -161,19 +159,44 @@ pub fn fetch(allocator: std.mem.Allocator, io: std.Io, request: Request) anyerro
         .extra_headers = request.headers,
     });
     defer req.deinit();
-    // The body is only passed on, so a server may encode it after all.
-    req.accept_encoding = @splat(true);
+    const connection = req.connection.?;
+    connection.closing = true;
+    send(&req, request.body) catch |err| {
+        const cause = connection.stream_writer.err orelse return err;
+        // The time is up, and reading could not be canceled again.
+        if (cause == error.Canceled) return cause;
+        // A server may answer and close before it has read everything.
+        return receive(&req) catch cause;
+    };
+    return receive(&req);
+}
 
-    req.transfer_encoding = .{ .content_length = request.body.len };
+fn send(req: *std.http.Client.Request, payload: []const u8) !void {
+    req.transfer_encoding = .{ .content_length = payload.len };
     var body = try req.sendBodyUnflushed(&.{});
-    try body.writer.writeAll(request.body);
+    try body.writer.writeAll(payload);
     try body.end();
     try req.connection.?.flush();
+}
 
-    var received = try req.receiveHead(&.{});
-    var response: Response = .{ .status = @intFromEnum(received.head.status) };
-    response.readBody(&received);
-    return response;
+/// Not `Request.receiveHead`: that returns interim responses, and fails when
+/// it does not know the content encoding.
+fn receive(req: *std.http.Client.Request) anyerror!Response {
+    while (true) {
+        const bytes = try req.reader.receiveHead();
+        const head = std.http.Client.Response.Head.parse(bytes) catch |err| switch (err) {
+            // The status line was valid, and it is what matters.
+            error.HttpContentEncodingUnsupported => return .{ .status = try std.fmt.parseInt(u16, bytes[9..12], 10) },
+            else => return err,
+        };
+        if (head.status.class() == .informational) continue;
+        var response: Response = .{ .status = @intFromEnum(head.status) };
+        // These two never have a body, whatever the header says.
+        if (head.status == .no_content or head.status == .not_modified) return response;
+        var transfer_buf: [64]u8 = undefined;
+        response.readBody(req.reader.bodyReader(&transfer_buf, head.transfer_encoding, head.content_length));
+        return response;
+    }
 }
 
 const Job = struct {
@@ -351,6 +374,64 @@ test "the status counts when the response body is cut off or invalid" {
         try std.testing.expectEqual(503, response.status);
         try std.testing.expectEqualStrings(case.received, response.body_buf[0..response.body_len]);
     }
+}
+
+test "the final status counts, with or without a body" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const cases = [_]struct { status: u16, answer: []const u8, body: []const u8 = "" }{
+        // The connection stays open, so waiting for a body would not end.
+        .{ .status = 204, .answer = "HTTP/1.1 204 No Content\r\n\r\n" },
+        .{ .status = 304, .answer = "HTTP/1.1 304 Not Modified\r\ncontent-length: 5\r\n\r\n" },
+        .{ .status = 200, .answer = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello", .body = "hello" },
+        // Encodings that std does not know.
+        .{ .status = 200, .answer = "HTTP/1.1 200 OK\r\ncontent-encoding: br\r\ncontent-length: 5\r\n\r\nhello" },
+        .{ .status = 503, .answer = "HTTP/1.1 503 no\r\ncontent-encoding: br\r\ncontent-length: 5\r\n\r\nhello" },
+    };
+    const overdue = try Overdue.create();
+    defer overdue.release();
+    for (cases) |case| {
+        var server = try ScriptedServer.init(case.answer, .hold);
+        try server.start();
+        defer server.deinit();
+        const response = try postTo(.native, overdue, &server, 20_000);
+        try std.testing.expectEqual(case.status, response.status);
+        try std.testing.expect(!response.body_failed);
+        try std.testing.expectEqualStrings(case.body, response.body_buf[0..response.body_len]);
+    }
+}
+
+test "an answer that comes before the request is complete counts" {
+    // Elsewhere the reset that follows may discard it.
+    if (builtin.single_threaded or builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    // More than the socket buffers hold.
+    const large = try allocator.alloc(u8, 32 << 20);
+    defer allocator.free(large);
+    @memset(large, 'x');
+    inline for (testing_mechanisms) |mechanism| {
+        const overdue = try Overdue.create();
+        defer overdue.release();
+        var server = try ScriptedServer.init("HTTP/1.1 503 busy\r\ncontent-length: 0\r\n\r\n", .answer_early);
+        try server.start();
+        defer server.deinit();
+        const response = try postWithin(mechanism, overdue, .{ .url = try server.url(), .headers = &.{}, .body = large }, 20_000);
+        try std.testing.expectEqual(503, response.status);
+        try expectAllEnded(overdue);
+    }
+}
+
+test "a connection that breaks while the request is sent has a cause to retry for" {
+    if (builtin.single_threaded or builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const large = try allocator.alloc(u8, 32 << 20);
+    defer allocator.free(large);
+    @memset(large, 'x');
+    const overdue = try Overdue.create();
+    defer overdue.release();
+    var server = try ScriptedServer.init("", .answer_early);
+    try server.start();
+    defer server.deinit();
+    try std.testing.expectError(error.ConnectionResetByPeer, postWithin(.native, overdue, .{ .url = try server.url(), .headers = &.{}, .body = large }, 20_000));
 }
 
 test "only the start of an endless response is read" {

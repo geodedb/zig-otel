@@ -471,6 +471,32 @@ test "the 32-bit counter does not repeat when its low word wraps" {
     }
 }
 
+test "the 32-bit counter counts right when threads carry into its high word" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const thread_count = 8;
+    const draws = 1000;
+    const Worker = struct {
+        fn run(counter: *SplitCounter, waiting: *std.atomic.Value(u32), out: *[draws]u64) void {
+            _ = waiting.fetchSub(1, .acq_rel);
+            while (waiting.load(.acquire) != 0) std.Thread.yield() catch {};
+            for (out) |*value| value.* = counter.next();
+        }
+    };
+    for (0..200) |_| {
+        const start = std.math.maxInt(u32) - thread_count * draws / 2;
+        var counter: SplitCounter = .{ .low = .init(start), .halves = .init(1) };
+        var waiting: std.atomic.Value(u32) = .init(thread_count);
+        var values: [thread_count][draws]u64 = undefined;
+        var threads: [thread_count]std.Thread = undefined;
+        for (&threads, &values) |*thread, *out| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &counter, &waiting, out });
+        for (threads) |thread| thread.join();
+
+        const all: *[thread_count * draws]u64 = @ptrCast(&values);
+        std.mem.sortUnstable(u64, all, {}, std.sort.asc(u64));
+        for (all, 0..) |value, i| try std.testing.expectEqual(@as(u64, start) + i, value);
+    }
+}
+
 test "the 32-bit counter tolerates a late update of its high word" {
     const half: u32 = SplitCounter.half;
     // `low` entered the next half, but `halves` still has the old value.

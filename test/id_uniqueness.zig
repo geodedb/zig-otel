@@ -44,9 +44,11 @@ fn drawSpanIds(random: *id.Random, ids: []u64) void {
     for (ids) |*out| out.* = @bitCast(random.generator().nextSpanId().bytes);
 }
 
-/// The first half of each trace ID, which is distinct on its own.
+/// Both halves of each trace ID. The first never repeats, the second only by
+/// chance.
 fn drawTraceIds(random: *id.Random, ids: []u64) void {
-    for (ids) |*out| out.* = @bitCast(random.generator().nextTraceId().bytes[0..8].*);
+    var pairs = std.mem.window(u64, ids, 2, 2);
+    while (pairs.next()) |pair| @constCast(pair)[0..2].* = @bitCast(random.generator().nextTraceId().bytes);
 }
 
 test "threads that share a generator get distinct IDs" {
@@ -105,6 +107,75 @@ test "init with a seed is reproducible and depends on the seed" {
         try std.testing.expectEqual(span, b.generator().nextSpanId());
         try std.testing.expect(!std.meta.eql(trace, c.generator().nextTraceId()));
         try std.testing.expect(!std.meta.eql(span, c.generator().nextSpanId()));
+    }
+}
+
+/// The inverse of the last step of `Random`, which has no secrets.
+fn unmix64(mixed: u64) u64 {
+    var z = mixed;
+    z = (z ^ (z >> 31) ^ (z >> 62)) *% 0x319642B2D24D8EC3;
+    z = (z ^ (z >> 27) ^ (z >> 54)) *% 0x96DE1B173F119089;
+    return (z ^ (z >> 30) ^ (z >> 60)) -% 0x9E3779B97F4A7C15;
+}
+
+/// The first trace ID of `random` as numbers.
+fn firstHalves(random: *id.Random) [2]u64 {
+    const bytes = random.generator().nextTraceId().bytes;
+    return .{ std.mem.readInt(u64, bytes[0..8], .little), std.mem.readInt(u64, bytes[8..16], .little) };
+}
+
+test "the second half of a trace ID does not follow from the first" {
+    const generators = 1000;
+    // SplitMix64 of 0 is published, so this tells whether `unmix64` is right.
+    try std.testing.expectEqual(@as(u64, 0), unmix64(0xE220A8397B1DCDAF));
+
+    for ([_]bool{ false, true }) |seeded| {
+        // What the generators have in common would let the first half predict
+        // the second. A copy gives 0 everywhere, and `mix64(~x)` next to
+        // `mix64(x)` gives all ones.
+        var seconds: [generators]u64 = undefined;
+        var by_xor: [generators]u64 = undefined;
+        var by_difference: [generators]u64 = undefined;
+        for (&seconds, &by_xor, &by_difference, 0..) |*second, *xor, *difference, i| {
+            var random = if (seeded) id.Random.init(i) else id.Random.initFromCsprng();
+            const halves = firstHalves(&random);
+            const inputs = [_]u64{ unmix64(halves[0]), unmix64(halves[1]) };
+            second.* = halves[1];
+            xor.* = inputs[0] ^ inputs[1];
+            difference.* = inputs[0] -% inputs[1];
+        }
+        try expectDistinct(&seconds);
+        try expectDistinct(&by_xor);
+        try expectDistinct(&by_difference);
+    }
+}
+
+test "threads that share a sequence get each ID equally often" {
+    const id_count = 100;
+    const rounds = 1000;
+    var trace_ids: [id_count]id.TraceId = undefined;
+    var span_ids: [id_count]id.SpanId = undefined;
+    for (&trace_ids, &span_ids, 0..) |*trace, *span, i| {
+        trace.* = .{ .bytes = @bitCast(@as(u128, i)) };
+        span.* = .{ .bytes = @bitCast(@as(u64, i)) };
+    }
+    var sequence = id.Sequence.init(&trace_ids, &span_ids);
+    const ids = try allocator.alloc(u64, thread_count * id_count * rounds);
+    defer allocator.free(ids);
+
+    const draw = struct {
+        fn traces(shared: *id.Sequence, out: []u64) void {
+            for (out) |*slot| slot.* = @truncate(@as(u128, @bitCast(shared.generator().nextTraceId().bytes)));
+        }
+        fn spans(shared: *id.Sequence, out: []u64) void {
+            for (out) |*slot| slot.* = @bitCast(shared.generator().nextSpanId().bytes);
+        }
+    };
+    inline for (.{ draw.traces, draw.spans }) |drawFn| {
+        try drawInThreads(ids, &sequence, drawFn);
+        var counts: [id_count]u32 = @splat(0);
+        for (ids) |i| counts[i] += 1;
+        for (counts) |count| try std.testing.expectEqual(@as(u32, thread_count * rounds), count);
     }
 }
 

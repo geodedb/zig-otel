@@ -159,12 +159,17 @@ one more resource attribute, `service.name`.
   passed for success, leaving the seed undefined (ENG-8142).
 - Threads that share a tracer provider no longer create duplicate trace and
   span IDs, and exporters that share a backoff generator no longer race on it.
-  `internal.id.Random` now mixes an atomic counter instead of advancing
-  `std.Random.DefaultPrng`, so `Random.init(seed)` stays reproducible but gives
-  other IDs than before (ENG-8165).
+  `internal.id.Random` now mixes an atomic counter (one behind a lock on
+  32-bit systems) instead of advancing `std.Random.DefaultPrng`. So
+  `Random.init(seed)` stays reproducible but gives other IDs than before, the
+  field `Random.prng` is gone, and the field `prng` of `OtlpHttpExporter` and
+  `OtlpGrpcExporter` is an `internal.id.Random`; its `random()` still returns
+  a `std.Random` (ENG-8165).
 - Parent and child no longer create the same IDs after `fork` on Linux, macOS
   and the BSDs. Restored snapshots of a virtual machine and Cygwin's `fork` on
-  Windows still repeat them (ENG-8165).
+  Windows still repeat them. So does, on macOS and the BSDs, a process that
+  gets the process ID of an ancestor again when no process between the two
+  created an ID (ENG-8165).
 
 ## [0.1.32] - 2026-12-21
 

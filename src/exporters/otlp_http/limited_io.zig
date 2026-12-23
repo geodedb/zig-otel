@@ -24,7 +24,7 @@ const time_limit = @import("../../internal/time_limit.zig");
 const sync = @import("../../internal/sync.zig");
 
 const attempt_delay_ms = 250;
-/// A lookup returns no more than this (see `HostName.lookup`).
+/// Addresses of a host that are tried; the others are ignored.
 const max_addresses = 16;
 
 /// Must not move after `io` was called.
@@ -72,26 +72,50 @@ fn lookup(
     const io = self.threaded.io();
     defer resolved.close(io);
 
-    var buffer: [2 * max_addresses]net.HostName.LookupResult = undefined;
-    var found: std.Io.Queue(net.HostName.LookupResult) = .init(&buffer);
-    try io.vtable.netLookup(userdata, host, &found, options);
-
     var addresses: [max_addresses]net.IpAddress = undefined;
-    var len: usize = 0;
-    while (found.getOneUncancelable(io)) |result| switch (result) {
-        .canonical_name => {},
-        .address => |address| if (len < addresses.len) {
-            addresses[len] = address;
-            len += 1;
-        },
-    } else |err| switch (err) {
-        error.Closed => {},
-    }
+    const len = try collect(io.vtable.netLookup, userdata, host, options, &addresses);
     if (len == 0) return;
     self.connected = connectFirst(addresses[0..len]);
     resolved.putOneUncancelable(io, .{ .address = addresses[0] }) catch |err| switch (err) {
         error.Closed => unreachable, // Only closed by this function.
     };
+}
+
+/// Look up `host` and store the first addresses. Returns their number.
+fn collect(
+    netLookup: @FieldType(std.Io.VTable, "netLookup"),
+    userdata: ?*anyopaque,
+    host: net.HostName,
+    options: net.HostName.LookupOptions,
+    addresses: *[max_addresses]net.IpAddress,
+) net.HostName.LookupError!usize {
+    var buffer: [2 * max_addresses]net.HostName.LookupResult = undefined;
+    var found: std.Io.Queue(net.HostName.LookupResult) = .init(&buffer);
+    // The lookup blocks while the queue is full, and `/etc/hosts` may list any
+    // number of addresses, so another thread empties it meanwhile.
+    var len: usize = 0;
+    const taker = std.Thread.spawn(.{}, takeAddresses, .{ &found, addresses, &len }) catch return error.SystemResources;
+    const looked_up = netLookup(userdata, host, &found, options);
+    // The lookup has closed the queue, so this ends.
+    taker.join();
+    try looked_up;
+    return len;
+}
+
+fn takeAddresses(
+    found: *std.Io.Queue(net.HostName.LookupResult),
+    addresses: *[max_addresses]net.IpAddress,
+    len: *usize,
+) void {
+    while (found.getOneUncancelable(sync.io())) |result| switch (result) {
+        .canonical_name => {},
+        .address => |address| if (len.* < addresses.len) {
+            addresses[len.*] = address;
+            len.* += 1;
+        },
+    } else |err| switch (err) {
+        error.Closed => {},
+    }
 }
 
 /// `Io.VTable.netConnectIp`
@@ -313,6 +337,32 @@ fn append(vectors: *[8]posix.iovec_const, len: *usize, bytes: []const u8) void {
 
 fn closeSocket(fd: posix.socket_t) void {
     _ = posix.system.close(fd);
+}
+
+/// A host with more addresses than any buffer here holds, as `/etc/hosts` can
+/// list them.
+fn manyAddresses(
+    _: ?*anyopaque,
+    _: net.HostName,
+    resolved: *std.Io.Queue(net.HostName.LookupResult),
+    options: net.HostName.LookupOptions,
+) net.HostName.LookupError!void {
+    const io = sync.io();
+    defer resolved.close(io);
+    for (0..1000) |i| {
+        const address: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, @intCast(i / 256), @intCast(i % 256) }, .port = options.port } };
+        resolved.putOneUncancelable(io, .{ .address = address }) catch |err| switch (err) {
+            error.Closed => unreachable,
+        };
+    }
+}
+
+test "a host may have any number of addresses" {
+    if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
+    var addresses: [max_addresses]net.IpAddress = undefined;
+    const len = try collect(manyAddresses, null, try .init("many.test"), .{ .port = 4318 }, &addresses);
+    try std.testing.expectEqual(max_addresses, len);
+    for (addresses, 0..) |address, i| try std.testing.expectEqual(i, address.ip4.bytes[3]);
 }
 
 fn connectWithin(addresses: []const net.IpAddress, timeout_ms: u64) !net.Socket {

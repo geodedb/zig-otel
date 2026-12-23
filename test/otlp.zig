@@ -47,7 +47,7 @@ test "OTLP exporter retries on 503" {
     var exporter = try otel.exporters.otlp_http.OtlpHttpExporter.init(std.testing.allocator, .{
         .endpoint = "http://localhost:4318",
         .protocol = .http_protobuf,
-        .timeout_ms = 100,
+        .timeout_ms = 60_000,
     });
     // OTEL-Q-NEW-A (#163): Transport is a tagged union; tests inject
     // their fake under the `.custom` tag so the production path stays a

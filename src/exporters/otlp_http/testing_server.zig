@@ -42,9 +42,11 @@ pub const ScriptedServer = struct {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
-    /// Needs a client that has connected.
     pub fn deinit(self: *ScriptedServer) void {
         self.stopped.set(sync.io());
+        // The client may have run out of time before it connected, and the
+        // thread would wait for it for ever.
+        if (self.listener.socket.address.connect(sync.io(), .{ .mode = .stream })) |stream| stream.close(sync.io()) else |_| {}
         self.thread.join();
         self.listener.deinit(sync.io());
     }

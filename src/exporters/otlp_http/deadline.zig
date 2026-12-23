@@ -305,6 +305,13 @@ fn postWithin(comptime mechanism: Mechanism, overdue: *Overdue, request: Request
     return postWith(mechanism, overdue, request);
 }
 
+test "the test server ends without a client" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var server = try ScriptedServer.init("", .hold);
+    try server.start();
+    server.deinit();
+}
+
 test "a response body that stalls ends the request at its deadline" {
     if (builtin.single_threaded) return error.SkipZigTest;
     inline for (testing_mechanisms) |mechanism| {

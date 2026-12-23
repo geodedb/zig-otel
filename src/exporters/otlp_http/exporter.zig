@@ -167,7 +167,7 @@ pub const OtlpHttpExporter = struct {
                 // classifier filter decides which become retries vs.
                 // bubble out.
                 if (!transport_mod.isRetryableTransportError(err)) return err;
-                if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+                if (!retry.shouldRetry(&self.prng)) return retry.failure();
                 continue;
             };
             switch (transport_mod.retryClassifyHttp(result.status)) {
@@ -175,7 +175,7 @@ pub const OtlpHttpExporter = struct {
                 .partial => return error.PartialSuccess,
                 .fatal => return error.RetryExhausted,
                 .retryable => {
-                    if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+                    if (!retry.shouldRetry(&self.prng)) return retry.failure();
                     continue;
                 },
             }

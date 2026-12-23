@@ -798,12 +798,15 @@ pub const RetryState = struct {
     elapsed_ms: u64 = 0,
     policy: RetryPolicy = .{},
     max_attempts: u32 = 5,
+    /// Whether `shouldRetry` gave up only because the time limit of the
+    /// calling thread was too close.
+    out_of_time: bool = false,
 
     /// Increment the attempt counter, compute backoff, and sleep the
     /// calling thread for that backoff. Returns `true` when the caller
     /// should continue the retry loop, `false` when the budget is
-    /// exhausted (in which case the caller should return
-    /// `error.RetryExhausted`). Does not sleep on the exhaustion path, nor
+    /// exhausted (in which case the caller should return the error of
+    /// `failure`). Does not sleep on the exhaustion path, nor
     /// when the backoff would use up the time limit of the calling thread.
     // fips-exempt: non-security — retry-backoff jitter (see nextBackoff).
     pub fn shouldRetry(self: *RetryState, prng: *std.Random.DefaultPrng) bool {
@@ -811,8 +814,13 @@ pub const RetryState = struct {
         const backoff_ns = nextBackoff(self.policy, self.attempt, prng);
         self.elapsed_ms += backoff_ns / std.time.ns_per_ms;
         if (self.attempt >= self.max_attempts or self.elapsed_ms >= self.policy.max_elapsed_ms) return false;
-        if (backoff_ns >= time_limit.remainingNs(time_limit.current())) return false;
-        return time_limit.sleep(backoff_ns);
+        self.out_of_time = backoff_ns >= time_limit.remainingNs(time_limit.current()) or !time_limit.sleep(backoff_ns);
+        return !self.out_of_time;
+    }
+
+    /// Why `shouldRetry` returned false.
+    pub fn failure(self: RetryState) error{ Timeout, RetryExhausted } {
+        return if (self.out_of_time) error.Timeout else error.RetryExhausted;
     }
 };
 
@@ -835,6 +843,7 @@ test "retry state honors max_attempts" {
     try std.testing.expect(st.shouldRetry(&prng));
     try std.testing.expect(!st.shouldRetry(&prng));
     try std.testing.expectEqual(@as(u32, 2), st.attempt);
+    try std.testing.expectEqual(error.RetryExhausted, st.failure());
 }
 
 test "a retry is not waited for when the pause does not fit into the time left" {
@@ -844,6 +853,7 @@ test "a retry is not waited for when the pause does not fit into the time left" 
     defer scope.end();
     var st: RetryState = .{ .policy = .{ .initial_backoff_ms = 20_000_000, .max_backoff_ms = 20_000_000, .max_elapsed_ms = std.math.maxInt(u64) } };
     try std.testing.expect(!st.shouldRetry(&prng));
+    try std.testing.expectEqual(error.Timeout, st.failure());
     try std.testing.expect(!time_limit.hasPassed(time_limit.current()));
 }
 
@@ -864,6 +874,7 @@ test "a pause between retries ends with the time limit" {
     var prng = std.Random.DefaultPrng.init(1);
     var st: RetryState = .{ .policy = .{ .initial_backoff_ms = 20_000_000, .max_backoff_ms = 20_000_000, .max_elapsed_ms = std.math.maxInt(u64) } };
     try std.testing.expect(!st.shouldRetry(&prng));
+    try std.testing.expectEqual(error.Timeout, st.failure());
 }
 
 test "a task of the pool is counted as ended only under the mutex" {

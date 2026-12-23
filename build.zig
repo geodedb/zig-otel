@@ -350,6 +350,37 @@ pub fn build(b: *std.Build) void {
         check_step.dependOn(&t.step);
     }
 
+    // ENG-8142: system clock, sleep and ID seeding. The process test starts
+    // itself twice and fails when the IDs repeat.
+    for ([_]?bool{ null, true }) |link_libc| {
+        const imports = [_]std.Build.Module.Import{.{ .name = "otel", .module = otel_module }};
+        const t = b.addTest(.{
+            .name = if (link_libc == null) "platform-time" else "platform-time-libc",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/platform_time.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = link_libc,
+                .imports = &imports,
+            }),
+        });
+        const identity = b.addExecutable(.{
+            .name = if (link_libc == null) "process-identity" else "process-identity-libc",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/process_identity.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = link_libc,
+                .imports = &imports,
+            }),
+        });
+        for ([_]*std.Build.Step.Compile{ t, identity }) |artifact| {
+            if (tsan) artifact.root_module.sanitize_thread = true;
+            unit_step.dependOn(&b.addRunArtifact(artifact).step);
+            check_step.dependOn(&artifact.step);
+        }
+    }
+
     // gRPC loopback test — the test source compiles regardless of the
     // grpc flag (it skips at runtime via `error.SkipZigTest` when the
     // flag is off). The test reaches the server harness through

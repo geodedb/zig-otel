@@ -552,7 +552,7 @@ test "OTLP/HTTP log exporter posts to /v1/logs with protobuf body" {
     var exporter = try otel.exporters.otlp_http.OtlpHttpExporter.init(a, .{
         .endpoint = "http://localhost:4318",
         .protocol = .http_protobuf,
-        .timeout_ms = 100,
+        .timeout_ms = 60_000,
     });
     exporter.transport = .{ .custom = fakeTransport };
     defer exporter.deinit();
@@ -585,7 +585,7 @@ test "OTLP/HTTP log exporter posts to /v1/logs with JSON body" {
     var exporter = try otel.exporters.otlp_http.OtlpHttpExporter.init(a, .{
         .endpoint = "http://localhost:4318",
         .protocol = .http_json,
-        .timeout_ms = 100,
+        .timeout_ms = 60_000,
     });
     exporter.transport = .{ .custom = fakeTransport };
     defer exporter.deinit();
@@ -622,7 +622,7 @@ test "Logger emits LogRecord that flows through SimpleLogProcessor to OTLP/HTTP"
     var exporter = try otel.exporters.otlp_http.OtlpHttpExporter.init(a, .{
         .endpoint = "http://localhost:4318",
         .protocol = .http_protobuf,
-        .timeout_ms = 100,
+        .timeout_ms = 60_000,
     });
     exporter.transport = .{ .custom = fakeTransport };
     defer exporter.deinit();

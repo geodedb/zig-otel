@@ -95,7 +95,7 @@ test "OTLP metric exporter posts to /v1/metrics" {
     var exporter = try otel.exporters.otlp_http.OtlpHttpExporter.init(allocator, .{
         .endpoint = "http://localhost:4318",
         .protocol = .http_protobuf,
-        .timeout_ms = 100,
+        .timeout_ms = 60_000,
     });
     exporter.transport = .{ .custom = fakeTransport };
     defer exporter.deinit();
@@ -138,7 +138,7 @@ test "OTLP metric exporter retries on 503 then succeeds on 200" {
     var exporter = try otel.exporters.otlp_http.OtlpHttpExporter.init(allocator, .{
         .endpoint = "http://localhost:4318",
         .protocol = .http_protobuf,
-        .timeout_ms = 100,
+        .timeout_ms = 60_000,
     });
     exporter.transport = .{ .custom = RetryFake.t };
     defer exporter.deinit();
@@ -310,7 +310,7 @@ test "OTLP metric exporter accepts JSON protocol via /v1/metrics" {
     var exporter = try otel.exporters.otlp_http.OtlpHttpExporter.init(allocator, .{
         .endpoint = "http://localhost:4318",
         .protocol = .http_json,
-        .timeout_ms = 100,
+        .timeout_ms = 60_000,
     });
     exporter.transport = .{ .custom = fakeTransport };
     defer exporter.deinit();

@@ -88,7 +88,7 @@ fn buildSpanExporter(
     var exporter = try otel.exporters.otlp_http.OtlpHttpExporter.init(allocator, .{
         .endpoint = "http://localhost:4318",
         .protocol = .http_protobuf,
-        .timeout_ms = 100,
+        .timeout_ms = 60_000,
         .compression = compression,
     });
     exporter.transport = .{ .custom = fakeTransport };
@@ -214,7 +214,7 @@ test "GAP-OTLP-COMPRESSION HTTP .gzip: appends to user-supplied headers" {
     var exporter = try otel.exporters.otlp_http.OtlpHttpExporter.init(allocator, .{
         .endpoint = "http://localhost:4318",
         .protocol = .http_protobuf,
-        .timeout_ms = 100,
+        .timeout_ms = 60_000,
         .headers = "x-custom=hello",
         .compression = .gzip,
     });

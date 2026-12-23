@@ -239,8 +239,10 @@ currently skipped pending an upstream HTTP/2 framing fix).
 
 - Zig: exactly 0.16.0 (uses `std.process.Init`, `std.Io.Writer`,
   `std.os.linux.clock_gettime`).
-- Platforms: Linux x86_64 and macOS aarch64. Windows x86_64 compiles, but
-  the host detector omits `host.name` there.
+- Platforms: Linux x86_64 and macOS aarch64. Windows x86_64 compiles and has
+  been tested only under Wine, not in CI; the host detector omits `host.name`
+  there. Systems without an operating system clock or random source
+  (freestanding, UEFI) need their own `Clock` and `IdGenerator`.
 - Tests: hermetic — no network access, no environment dependence outside
   the explicit `OTEL_*` cases under test.
 

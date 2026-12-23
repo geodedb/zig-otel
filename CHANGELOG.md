@@ -36,6 +36,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   part of `zig build test`, and every public declaration is compiled there.
 - `otel.version` and `telemetry.sdk.version` report the package version; they
   had stayed at 0.1.30.
+- On Windows, timestamps are no longer 0, the wait between export retries
+  really happens, and trace and span IDs no longer repeat between processes.
+  Programs there now import `bcrypt.dll` for `BCryptGenRandom` (ENG-8142).
+- Timestamps are no longer 0 on the BSDs and visionOS, nor on WASI, where
+  waits and ID seeds now work too. Systems without a clock or random source,
+  such as freestanding and UEFI, need their own `Clock` and `IdGenerator`
+  (ENG-8142).
+- If the system random source fails, ID seeds mix the time, process ID, a
+  stack address and a counter, and a warning is logged once. Before, the
+  process ID was never included, and on Linux with libc a failed `getrandom`
+  passed for success, leaving the seed undefined (ENG-8142).
 
 ## [0.1.32] - 2026-12-21
 

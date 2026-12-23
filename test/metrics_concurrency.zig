@@ -223,3 +223,46 @@ test "pointFor: collect concurrent with record observes consistent points" {
     for (final[0].points) |p| total += p.value.number.int;
     try std.testing.expectEqual(@as(i64, iters), total);
 }
+
+const Creator = struct {
+    const per_thread = 50;
+
+    meter: otel.api.metrics.Meter,
+    failed: bool = false,
+
+    fn run(self: *Creator) void {
+        for (0..per_thread) |_| {
+            const counter = self.meter.counter(.{ .name = "events", .kind = .counter }) catch {
+                self.failed = true;
+                return;
+            };
+            counter.add(1, &.{});
+        }
+    }
+};
+
+// ENG-8173: without the lock around the provider's list of instruments,
+// threads lose instruments or append to a list that has just moved.
+test "threads that create instruments on one provider lose none" {
+    if (@import("build_options").otel_disabled) return error.SkipZigTest;
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+
+    var resource = try sdk_resource.defaultResource(std.testing.allocator);
+    defer resource.deinit();
+    var mp = try sdk_metrics.MeterProvider.init(std.testing.allocator, .{ .resource = &resource });
+    defer mp.deinit();
+
+    var creators: [8]Creator = @splat(.{ .meter = mp.meter(.{ .name = "race" }) });
+    var threads: [creators.len]std.Thread = undefined;
+    for (&threads, &creators) |*thread, *creator| thread.* = try std.Thread.spawn(.{}, Creator.run, .{creator});
+    for (0..20) |_| {
+        const snap = try sdk_metrics.collect(&mp, std.testing.allocator);
+        sdk_metrics.freeSnapshot(std.testing.allocator, snap);
+    }
+    for (threads) |thread| thread.join();
+
+    for (creators) |creator| try std.testing.expect(!creator.failed);
+    const final = try sdk_metrics.collect(&mp, std.testing.allocator);
+    defer sdk_metrics.freeSnapshot(std.testing.allocator, final);
+    try std.testing.expectEqual(creators.len * Creator.per_thread, final.len);
+}

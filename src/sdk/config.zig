@@ -16,8 +16,8 @@ const jaeger_propagator = @import("../propagation/jaeger.zig");
 const environ_mod = @import("../internal/environ.zig");
 const sync = @import("../internal/sync.zig");
 
-/// Largest `OTEL_CONFIG_FILE` accepted.
-const max_config_file_bytes: usize = 1 << 20;
+/// Largest `OTEL_CONFIG_FILE` accepted, in bytes.
+pub const max_config_file_bytes: usize = 1 << 20;
 
 pub const ExporterKind = enum {
     in_memory,
@@ -507,7 +507,13 @@ pub const EnvMap = std.process.Environ.Map;
 /// executable started by Zig's own startup code; anywhere else (for example
 /// a Linux library built without libc and loaded by a foreign program) it
 /// returns `error.EnvironmentUnavailable`, and the caller passes the
-/// environment to `resolveWithEnvMap` instead.
+/// environment to `resolveWithEnvMap` instead. The same goes for a program
+/// without libc that replaced `std.Options.debug_threaded_io`.
+///
+/// With libc, no other thread may call `setenv`, `putenv` or `unsetenv`
+/// during this call, as for `getenv` itself.
+///
+/// Variables set to an empty value count as unset.
 ///
 /// Ownership: every string field that env or YAML populates becomes
 /// allocator-owned. Callers MUST call `cfg.deinit(allocator)` to free.
@@ -528,8 +534,9 @@ pub fn resolveWithEnvMap(allocator: std.mem.Allocator, user_overrides: ?Config, 
 
     try applyEnvFromMap(&cfg, allocator, env_map);
 
-    if (env_map.get("OTEL_CONFIG_FILE")) |path| {
-        const data = try std.Io.Dir.cwd().readFileAlloc(sync.io(), path, allocator, .limited(max_config_file_bytes));
+    if (environ_mod.lookup(env_map, "OTEL_CONFIG_FILE")) |path| {
+        // The limit counts as exceeded once it is reached.
+        const data = try std.Io.Dir.cwd().readFileAlloc(sync.io(), path, allocator, .limited(max_config_file_bytes + 1));
         defer allocator.free(data);
         if (build_options.use_devnw_config) {
             try applyYamlStringDevnw(&cfg, allocator, data);
@@ -551,45 +558,45 @@ pub fn resolveWithEnvMap(allocator: std.mem.Allocator, user_overrides: ?Config, 
 /// Test-friendly: callers that don't want the live process environment
 /// can pass a synthetic `EnvMap`.
 pub fn applyEnvFromMap(cfg: *Config, allocator: std.mem.Allocator, env_map: *const EnvMap) !void {
-    if (env_map.get("OTEL_SDK_DISABLED")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_SDK_DISABLED")) |v| {
         cfg.disabled = parseBool(v) orelse cfg.disabled;
     }
-    if (env_map.get("OTEL_LOG_LEVEL")) |v| applyLogLevel(cfg, v);
-    if (env_map.get("OTEL_TRACES_SAMPLER")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_LOG_LEVEL")) |v| applyLogLevel(cfg, v);
+    if (environ_mod.lookup(env_map, "OTEL_TRACES_SAMPLER")) |v| {
         if (std.mem.eql(u8, v, "always_on")) cfg.traces.sampler = .always_on;
         if (std.mem.eql(u8, v, "always_off")) cfg.traces.sampler = .always_off;
         if (std.mem.eql(u8, v, "parentbased_always_on") or std.mem.eql(u8, v, "parentbased_always_off")) cfg.traces.sampler = .parent_based;
         if (std.mem.eql(u8, v, "traceidratio") or std.mem.eql(u8, v, "parentbased_traceidratio")) cfg.traces.sampler = .traceidratio;
     }
-    if (env_map.get("OTEL_TRACES_SAMPLER_ARG")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_TRACES_SAMPLER_ARG")) |v| {
         cfg.traces.sampler_arg = std.fmt.parseFloat(f64, v) catch cfg.traces.sampler_arg;
     }
-    if (env_map.get("OTEL_TRACES_EXPORTER")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_TRACES_EXPORTER")) |v| {
         cfg.traces.exporter = ExporterKind.fromString(v);
     }
-    if (env_map.get("OTEL_METRICS_EXPORTER")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_METRICS_EXPORTER")) |v| {
         cfg.metrics.exporter = ExporterKind.fromString(v);
     }
-    if (env_map.get("OTEL_LOGS_EXPORTER")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_LOGS_EXPORTER")) |v| {
         cfg.logs.exporter = ExporterKind.fromString(v);
     }
-    if (env_map.get("OTEL_EXPORTER_OTLP_ENDPOINT")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_EXPORTER_OTLP_ENDPOINT")) |v| {
         try setOwnedEndpoint(&cfg.traces.otlp, allocator, v);
         try setOwnedEndpoint(&cfg.metrics.otlp, allocator, v);
         try setOwnedEndpoint(&cfg.logs.otlp, allocator, v);
     }
-    if (env_map.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")) |v| try setOwnedEndpoint(&cfg.traces.otlp, allocator, v);
-    if (env_map.get("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")) |v| try setOwnedEndpoint(&cfg.metrics.otlp, allocator, v);
-    if (env_map.get("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")) |v| try setOwnedEndpoint(&cfg.logs.otlp, allocator, v);
+    if (environ_mod.lookup(env_map, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")) |v| try setOwnedEndpoint(&cfg.traces.otlp, allocator, v);
+    if (environ_mod.lookup(env_map, "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")) |v| try setOwnedEndpoint(&cfg.metrics.otlp, allocator, v);
+    if (environ_mod.lookup(env_map, "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")) |v| try setOwnedEndpoint(&cfg.logs.otlp, allocator, v);
 
-    if (env_map.get("OTEL_EXPORTER_OTLP_PROTOCOL")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_EXPORTER_OTLP_PROTOCOL")) |v| {
         if (Protocol.fromString(v)) |p| {
             cfg.traces.otlp.protocol = p;
             cfg.metrics.otlp.protocol = p;
             cfg.logs.otlp.protocol = p;
         }
     }
-    if (env_map.get("OTEL_EXPORTER_OTLP_TIMEOUT")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_EXPORTER_OTLP_TIMEOUT")) |v| {
         const ms = std.fmt.parseInt(u64, v, 10) catch null;
         if (ms) |m| {
             cfg.traces.otlp.timeout_ms = m;
@@ -597,18 +604,18 @@ pub fn applyEnvFromMap(cfg: *Config, allocator: std.mem.Allocator, env_map: *con
             cfg.logs.otlp.timeout_ms = m;
         }
     }
-    if (env_map.get("OTEL_EXPORTER_OTLP_HEADERS")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_EXPORTER_OTLP_HEADERS")) |v| {
         try setOwnedHeaders(&cfg.traces.otlp, allocator, v);
         try setOwnedHeaders(&cfg.metrics.otlp, allocator, v);
         try setOwnedHeaders(&cfg.logs.otlp, allocator, v);
     }
-    if (env_map.get("OTEL_SERVICE_NAME")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_SERVICE_NAME")) |v| {
         try setOwnedString(&cfg.service_name, &cfg.service_name_owned, allocator, v);
     }
-    if (env_map.get("OTEL_RESOURCE_ATTRIBUTES")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_RESOURCE_ATTRIBUTES")) |v| {
         try setOwnedString(&cfg.resource_attributes, &cfg.resource_attributes_owned, allocator, v);
     }
-    if (env_map.get("OTEL_PROPAGATORS")) |v| {
+    if (environ_mod.lookup(env_map, "OTEL_PROPAGATORS")) |v| {
         // OTEL_PROPAGATORS may be a single token or a comma-separated
         // list. The single-token branch maps directly onto a single
         // configured propagator; a multi-token list selects the
@@ -652,15 +659,13 @@ pub fn applyEnvFromMap(cfg: *Config, allocator: std.mem.Allocator, env_map: *con
 /// crash the SDK; falling back to the in-struct default keeps the
 /// process running with sane behaviour.
 fn parseU64Env(env_map: *const EnvMap, name: []const u8) ?u64 {
-    const v = env_map.get(name) orelse return null;
-    if (v.len == 0) return null;
+    const v = environ_mod.lookup(env_map, name) orelse return null;
     return std.fmt.parseInt(u64, v, 10) catch null;
 }
 
 /// `parseU64Env` for `u32` fields (queue / batch sizes).
 fn parseU32Env(env_map: *const EnvMap, name: []const u8) ?u32 {
-    const v = env_map.get(name) orelse return null;
-    if (v.len == 0) return null;
+    const v = environ_mod.lookup(env_map, name) orelse return null;
     return std.fmt.parseInt(u32, v, 10) catch null;
 }
 

@@ -11,6 +11,9 @@ const attrs = @import("../internal/attributes.zig");
 const semconv = @import("../generated/semconv.zig");
 const build_options = @import("build_options");
 const environ_mod = @import("../internal/environ.zig");
+const percent = @import("../propagation/percent.zig");
+
+const log = std.log.scoped(.otel);
 
 const EnvMap = std.process.Environ.Map;
 
@@ -90,23 +93,48 @@ fn envMapDetect(ctx: ?*anyopaque, allocator: std.mem.Allocator) anyerror!Resourc
 fn resourceFromEnvMap(allocator: std.mem.Allocator, env_map: *const EnvMap) !Resource {
     var r = Resource.init(allocator);
     errdefer r.deinit();
-    if (env_map.get("OTEL_RESOURCE_ATTRIBUTES")) |val| try parseResourceAttributes(&r, val);
+    if (environ_mod.lookup(env_map, "OTEL_RESOURCE_ATTRIBUTES")) |val| try parseResourceAttributes(&r, val);
     // Applied last: the spec gives OTEL_SERVICE_NAME precedence over a
     // service.name listed in OTEL_RESOURCE_ATTRIBUTES.
-    if (env_map.get("OTEL_SERVICE_NAME")) |val| try r.attributes.putString(semconv.service_name, val);
+    if (environ_mod.lookup(env_map, "OTEL_SERVICE_NAME")) |val| try r.attributes.putString(semconv.service_name, val);
     return r;
 }
 
+/// Reads `key=value` pairs separated by commas, both percent-encoded. As the
+/// specification asks, an error in one pair discards the whole list.
 fn parseResourceAttributes(r: *Resource, raw: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(r.attributes.arena.child_allocator);
+    defer arena.deinit();
+    const pairs = decodePairs(arena.allocator(), raw) catch |err| switch (err) {
+        error.InvalidPercentEncoding, error.InvalidPair => {
+            log.warn("ignoring all configured resource attributes: {t}", .{err});
+            return;
+        },
+        error.OutOfMemory => |e| return e,
+    };
+    for (pairs) |pair| try r.attributes.putString(pair.key, pair.value);
+}
+
+const Pair = struct { key: []const u8, value: []const u8 };
+
+fn decodePairs(arena: std.mem.Allocator, raw: []const u8) ![]const Pair {
+    var pairs: std.ArrayList(Pair) = .empty;
     var iter = std.mem.splitScalar(u8, raw, ',');
     while (iter.next()) |pair_raw| {
         const pair = std.mem.trim(u8, pair_raw, " \t");
         if (pair.len == 0) continue;
-        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-        const key = std.mem.trim(u8, pair[0..eq], " \t");
-        const value = std.mem.trim(u8, pair[eq + 1 ..], " \t");
-        try r.attributes.putString(key, value);
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return error.InvalidPair;
+        const key = try decodeTrimmed(arena, pair[0..eq]);
+        if (key.len == 0) return error.InvalidPair;
+        try pairs.append(arena, .{ .key = key, .value = try decodeTrimmed(arena, pair[eq + 1 ..]) });
     }
+    return pairs.items;
+}
+
+fn decodeTrimmed(arena: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try percent.percentDecode(arena, &out, std.mem.trim(u8, raw, " \t"));
+    return out.items;
 }
 
 pub fn processDetector() Detector {

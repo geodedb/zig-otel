@@ -86,12 +86,57 @@ pub const SpanProcessor = struct {
     }
 };
 
+/// Spans or log records that a processor without a queue could not export.
+/// Whoever ended the span or logged the record is not told, and there is no
+/// log line for each, because a log bridge would turn it into another record.
+pub const ExportFailures = struct {
+    /// Guards the other fields.
+    mutex: internal_sync.Mutex = .{},
+    count: u64 = 0,
+    latest: anyerror = error.ExportFailed,
+    /// `count` as of the last `forceFlush`.
+    returned: u64 = 0,
+    warned: bool = false,
+
+    /// Take the result of exporting one item.
+    pub fn check(self: *ExportFailures, result: anyerror!SpanExportResult) void {
+        const err: anyerror = if (result) |value| switch (value) {
+            .success, .partial_success => return,
+            .failure => error.ExportFailed,
+        } else |err| err;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.count += 1;
+        self.latest = err;
+    }
+
+    /// Return the latest error, unless an earlier call did.
+    pub fn flush(self: *ExportFailures) anyerror!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.count == self.returned) return;
+        self.returned = self.count;
+        return self.latest;
+    }
+
+    /// Log the number of lost items, only once.
+    pub fn warn(self: *ExportFailures, comptime items: []const u8) void {
+        self.mutex.lock();
+        const count = if (self.warned) 0 else self.count;
+        self.warned = self.warned or count > 0;
+        const latest = self.latest;
+        self.mutex.unlock();
+        if (count > 0) log.warn(items ++ " not exported: {d}, the last because of {t}", .{ count, latest });
+    }
+};
+
 /// Synchronous span processor — calls the exporter inline on `onEnd`.
 /// Suitable for tests, the in-memory exporter, and short-lived CLIs.
 pub const SimpleSpanProcessor = struct {
     allocator: std.mem.Allocator,
     exporter: SpanExporter,
     resource_ref: *const Resource,
+    failures: ExportFailures = .{},
 
     pub fn init(allocator: std.mem.Allocator, exporter: SpanExporter, resource_ref: *const Resource) SimpleSpanProcessor {
         return .{ .allocator = allocator, .exporter = exporter, .resource_ref = resource_ref };
@@ -121,16 +166,19 @@ fn simpleOnEnd(ctx: ?*anyopaque, span: *trace_api.SpanState) void {
         .resource = self.resource_ref,
         .dropped_attributes_count = span.attributes.dropped,
     };
-    _ = self.exporter.exportSpans(&[_]SpanData{data}) catch {};
+    self.failures.check(self.exporter.exportSpans(&[_]SpanData{data}));
 }
 
 fn simpleForceFlush(ctx: ?*anyopaque, timeout_ms: u64) anyerror!void {
     const self: *SimpleSpanProcessor = @ptrCast(@alignCast(ctx.?));
-    try self.exporter.forceFlush(timeout_ms);
+    const flushed = self.exporter.forceFlush(timeout_ms);
+    try self.failures.flush();
+    return flushed;
 }
 
 fn simpleShutdown(ctx: ?*anyopaque) void {
     const self: *SimpleSpanProcessor = @ptrCast(@alignCast(ctx.?));
+    self.failures.warn("spans");
     self.exporter.shutdown();
 }
 

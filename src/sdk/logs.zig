@@ -31,6 +31,7 @@ pub const SimpleLogProcessor = struct {
     allocator: std.mem.Allocator,
     exporter: exp.LogExporter,
     resource_ref: *const Resource,
+    failures: exp.ExportFailures = .{},
 
     pub fn init(allocator: std.mem.Allocator, exporter: exp.LogExporter, resource_ref: *const Resource) SimpleLogProcessor {
         return .{ .allocator = allocator, .exporter = exporter, .resource_ref = resource_ref };
@@ -53,16 +54,19 @@ fn simpleEmit(ctx: ?*anyopaque, record: logs_api.LogRecord) void {
     var rec = record;
     correlate(ctx_mod.current(), &rec);
     var data = [1]exp.LogData{.{ .record = rec, .instrumentation_scope = rec.scope, .resource = self.resource_ref }};
-    _ = self.exporter.exportLogs(&data) catch {};
+    self.failures.check(self.exporter.exportLogs(&data));
 }
 
 fn simpleFlush(ctx: ?*anyopaque, timeout_ms: u64) anyerror!void {
     const self: *SimpleLogProcessor = @ptrCast(@alignCast(ctx.?));
-    try self.exporter.forceFlush(timeout_ms);
+    const flushed = self.exporter.forceFlush(timeout_ms);
+    try self.failures.flush();
+    return flushed;
 }
 
 fn simpleShutdown(ctx: ?*anyopaque) void {
     const self: *SimpleLogProcessor = @ptrCast(@alignCast(ctx.?));
+    self.failures.warn("log records");
     self.exporter.shutdown();
 }
 

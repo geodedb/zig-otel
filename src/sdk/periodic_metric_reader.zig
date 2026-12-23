@@ -33,6 +33,8 @@ const sdk_metrics = @import("metrics.zig");
 const config_mod = @import("config.zig");
 const internal_sync = @import("../internal/sync.zig");
 
+const log = std.log.scoped(.otel);
+
 /// Zero-arg `Mutex` used to guard the reader's shutdown / flush
 /// signalling. This is the shared `internal/sync.zig` `Mutex` — a thin
 /// wrapper around `std.Io.Mutex`'s `*Uncancelable` API on the global
@@ -157,6 +159,8 @@ pub const PeriodicMetricReader = struct {
     exporter: exp.MetricExporter,
     interval_ms: u64,
     export_timeout_ms: u64,
+    /// The limit of every export but the last. Shutdown sets it.
+    deadline: time_limit.Deadline = .{},
 
     /// Guards `state` + `flush_pending` + `flush_completed_seq` + the
     /// shutdown wake-up signalling. Held only briefly; the long-running
@@ -233,10 +237,11 @@ pub const PeriodicMetricReader = struct {
             // Inline path: run the cycle on the caller's thread so
             // `forceFlush` works even when `start()` hasn't been called.
             self.mu.unlock();
-            const scope = time_limit.start(timeout_ms);
+            const outer = time_limit.start(timeout_ms);
+            defer outer.end();
+            const scope = time_limit.follow(&self.deadline);
             defer scope.end();
-            try self.collectAndExport();
-            return;
+            return self.collectAndExport();
         }
         const target_seq = self.flush_completed_seq + 1;
         // QN-NEW-5: snapshot the failure count under `mu` so we can tell
@@ -270,9 +275,9 @@ pub const PeriodicMetricReader = struct {
     /// Stop the timer thread and shut the exporter down. After this
     /// returns the reader is permanently inert. Idempotent.
     ///
-    /// Takes up to `time_limit.shutdown_timeout_ms` for a last export. An
-    /// export that is already running ends with its own timeout, and the last
-    /// one is left out if it did time out.
+    /// An export that is already running gets up to
+    /// `time_limit.shutdown_timeout_ms` to end, and after it a last one gets
+    /// as much again. The last one is left out if the running one timed out.
     pub fn shutdown(self: *PeriodicMetricReader) void {
         self.mu.lock();
         if (self.state == .stopped) {
@@ -285,18 +290,27 @@ pub const PeriodicMetricReader = struct {
         self.cond.broadcast();
         self.mu.unlock();
 
-        const scope = time_limit.start(time_limit.shutdown_timeout_ms);
-        defer scope.end();
+        const shutdown_limit = time_limit.after(time_limit.shutdown_timeout_ms);
+        self.deadline.shorten(time_limit.earliest(time_limit.current(), shutdown_limit));
         if (self.thread) |t| {
             t.join();
             self.thread = null;
         }
-
-        // One last best-effort flush so any final aggregations make it
-        // out before the exporter closes.
-        const timed_out = self.failed_exports > failed_before and self.last_export_error.? == error.Timeout;
-        if (!timed_out) self.collectAndExport() catch {};
+        self.exportLast(failed_before) catch |err| {
+            log.warn("metrics not exported before shutdown: {t}", .{err});
+        };
         self.exporter.shutdown();
+    }
+
+    fn exportLast(self: *PeriodicMetricReader, failed_before: u64) !void {
+        self.mu.lock();
+        const timed_out = self.failed_exports != failed_before and self.last_export_error.? == error.Timeout;
+        self.mu.unlock();
+        // The collector does not answer; do not wait for it again.
+        if (timed_out) return error.Timeout;
+        const scope = time_limit.start(time_limit.shutdown_timeout_ms);
+        defer scope.end();
+        try self.collectAndExport();
     }
 
     pub fn deinit(self: *PeriodicMetricReader) void {
@@ -306,6 +320,8 @@ pub const PeriodicMetricReader = struct {
     }
 
     fn timerLoop(self: *PeriodicMetricReader) void {
+        const scope = time_limit.follow(&self.deadline);
+        defer scope.end();
         const interval_ns: u64 = self.interval_ms *| std.time.ns_per_ms;
         while (true) {
             self.mu.lock();
@@ -356,9 +372,11 @@ pub const PeriodicMetricReader = struct {
         // QN-NEW-5: capture export failures instead of swallowing them so
         // `forceFlush` can surface the underlying rejection (the collector
         // refused the data) rather than only ever reporting timeouts.
-        if (self.exporter.exportMetrics(snap)) |_| {
-            // exported (the in-memory recorder / OTLP path returned a
-            // result); fall through to the flush below.
+        if (self.exporter.exportMetrics(snap)) |result| {
+            if (result == .failure) {
+                self.recordExportError(error.ExportFailed);
+                return error.ExportFailed;
+            }
         } else |err| {
             self.recordExportError(err);
             return err;

@@ -250,9 +250,11 @@ pub const MeterProvider = struct {
     }
 
     pub fn deinit(self: *MeterProvider) void {
-        const scope = time_limit.start(time_limit.shutdown_timeout_ms);
-        defer scope.end();
-        for (self.config.readers) |r| r.shutdownFn(r.ctx);
+        {
+            const scope = time_limit.start(time_limit.shutdown_timeout_ms);
+            defer scope.end();
+            for (self.config.readers) |r| r.shutdownFn(r.ctx);
+        }
         // Joins the reader's thread and exports what is pending, so it has
         // to happen while the instruments and the exporter are alive.
         if (self.owned_reader) |r| {
@@ -362,11 +364,17 @@ pub const MeterProvider = struct {
     pub fn forceFlush(self: *MeterProvider, timeout_ms: u64) !void {
         const scope = time_limit.start(timeout_ms);
         defer scope.end();
-        for (self.config.readers) |r| try r.forceFlushFn(r.ctx, time_limit.remainingMs(time_limit.current()));
+        var failure: ?anyerror = null;
+        for (self.config.readers) |r| r.forceFlushFn(r.ctx, time_limit.remainingMs(time_limit.current())) catch |err| {
+            failure = failure orelse err;
+        };
         if (self.owned_reader) |r| {
             r.attach(self);
-            try r.forceFlush(time_limit.remainingMs(time_limit.current()));
+            r.forceFlush(time_limit.remainingMs(time_limit.current())) catch |err| {
+                failure = failure orelse err;
+            };
         }
+        if (failure) |err| return err;
     }
 
     fn startOwnedReader(self: *MeterProvider) void {

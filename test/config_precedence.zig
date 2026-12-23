@@ -95,6 +95,12 @@ test "attributes from code are merged by key and taken literally" {
     });
 }
 
+test "a resolved config can be passed to resolve again" {
+    var first = try resolveEnv(&.{}, .{ .resource_attributes = "share=50%", .service_name = "checkout" });
+    defer first.deinit(allocator);
+    try expectResource(&.{}, first, &.{ .{ "share", "50%" }, .{ "service.name", "checkout" } });
+}
+
 test "a config built by hand takes its attributes literally" {
     const cfg: Config = .{ .resource_attributes = "share=50%", .traces = .{ .exporter = .none } };
     var tp = try TracerProvider.initFromConfig(allocator, &cfg);
@@ -150,6 +156,14 @@ test "sampler_arg in YAML may be quoted and must be a number" {
             defer cfg.deinit(allocator);
             try load(&cfg, allocator, source);
             try std.testing.expectEqual(0.25, cfg.traces.sampler_arg);
+        }
+        for ([_][]const u8{ "", "~", "null" }) |value| {
+            const source = try std.fmt.allocPrint(allocator, "traces:\n  sampler_arg: {s}\n", .{value});
+            defer allocator.free(source);
+            var cfg: Config = .{ .traces = .{ .sampler_arg = 0.75 } };
+            defer cfg.deinit(allocator);
+            try load(&cfg, allocator, source);
+            try std.testing.expectEqual(0.75, cfg.traces.sampler_arg);
         }
         for ([_][]const u8{ "often", "\"often\"", "\"\"", "true" }) |value| {
             const source = try std.fmt.allocPrint(allocator, "traces:\n  sampler_arg: {s}\n", .{value});

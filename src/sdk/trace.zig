@@ -4,6 +4,7 @@
 // Trace SDK — TracerProvider, samplers, and Span lifecycle.
 
 const std = @import("std");
+const time_limit = @import("../internal/time_limit.zig");
 const trace_api = @import("../api/trace.zig");
 const ctx_mod = @import("../api/context.zig");
 const id_mod = @import("../internal/id.zig");
@@ -269,18 +270,19 @@ pub const TracerProvider = struct {
     }
 
     pub fn deinit(self: *TracerProvider) void {
-        for (self.processors) |p| p.shutdown();
+        self.shutdown();
+        // Before the pool: spans still queued or being exported go back to it.
+        switch (self.default_processor) {
+            .none => {},
+            .simple => |sp| self.allocator.destroy(sp),
+            .batch => |bsp| bsp.deinit(),
+        }
         // Drain the pool BEFORE freeing the pool struct so any
         // pooled SpanStates run their final deinit while the
         // child allocator is still valid.
         self.pool.deinit();
         self.allocator.destroy(self.pool);
         self.allocator.free(self.processors);
-        switch (self.default_processor) {
-            .none => {},
-            .simple => |sp| self.allocator.destroy(sp),
-            .batch => |bsp| bsp.deinit(),
-        }
         // Order: free the factory-allocated exporter LAST among the
         // export-pipeline pieces so the processor's `shutdown` can
         // observe a live exporter. By this point all processors have
@@ -354,12 +356,21 @@ pub const TracerProvider = struct {
         return self;
     }
 
+    /// Export what is queued, for up to `time_limit.shutdown_timeout_ms`, and
+    /// close the exporters. What is left then is dropped, as is everything
+    /// after a collector let an export time out.
     pub fn shutdown(self: *TracerProvider) void {
+        const scope = time_limit.start(time_limit.shutdown_timeout_ms);
+        defer scope.end();
         for (self.processors) |p| p.shutdown();
     }
 
+    /// Export what is queued. `timeout_ms` limits all of it together; spans
+    /// that were not reached stay queued.
     pub fn forceFlush(self: *TracerProvider, timeout_ms: u64) !void {
-        for (self.processors) |p| try p.forceFlush(timeout_ms);
+        const scope = time_limit.start(timeout_ms);
+        defer scope.end();
+        for (self.processors) |p| try p.forceFlush(time_limit.remainingMs(time_limit.current()));
     }
 
     pub fn tracer(self: *TracerProvider, scope: trace_api.InstrumentationScope) trace_api.Tracer {

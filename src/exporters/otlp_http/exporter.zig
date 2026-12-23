@@ -21,6 +21,7 @@ const id_mod = @import("../../internal/id.zig");
 
 const transport_mod = @import("transport.zig");
 const deadline_mod = @import("deadline.zig");
+const time_limit = @import("../../internal/time_limit.zig");
 const compression_mod = @import("compression.zig");
 const spans_mod = @import("spans.zig");
 const metrics_mod = @import("metrics.zig");
@@ -55,6 +56,8 @@ pub const OtlpHttpExporter = struct {
     // fips-exempt: non-security — exporter-local ID/jitter PRNG; not a secret.
     prng: std.Random.DefaultPrng,
     closed: bool = false,
+    /// Requests that outlived their timeout; null once deinitialized.
+    overdue: ?*deadline_mod.Overdue = null,
     /// GAP-SEC-M-6: the response-body buffer is now read-only via the
     /// `lastResponseBody`/`lastResponseStatus` accessors. The fields
     /// remain pub for the in-process httpTransportImpl writer (which
@@ -90,6 +93,7 @@ pub const OtlpHttpExporter = struct {
         // construction path is covered.
         try config_mod.validateEndpoint(config.endpoint, config.allow_loopback);
         return .{
+            .overdue = try deadline_mod.Overdue.create(),
             .allocator = allocator,
             .config = config,
             .transport = .stdlib_io,
@@ -102,6 +106,8 @@ pub const OtlpHttpExporter = struct {
 
     pub fn deinit(self: *OtlpHttpExporter) void {
         self.closed = true;
+        if (self.overdue) |overdue| overdue.release();
+        self.overdue = null;
     }
 
     pub fn spanExporter(self: *OtlpHttpExporter) exp.SpanExporter {
@@ -150,12 +156,14 @@ pub const OtlpHttpExporter = struct {
         // Zero cannot mean "no limit": the caller could then block for ever.
         const defaults: OtlpConfig = .{};
         const timeout_ms = if (self.config.timeout_ms == 0) defaults.timeout_ms else self.config.timeout_ms;
-        const deadline = deadline_mod.after(timeout_ms);
+        const caller_limit = time_limit.current();
+        const deadline = time_limit.earliest(time_limit.after(timeout_ms), caller_limit);
+        if (time_limit.hasPassed(deadline)) return error.Timeout;
         var retry: exp.RetryState = .{};
         // Do not sleep longer between attempts than the export may take. A
-        // custom transport gets `timeout_ms` and handles it itself.
-        if (self.transport == .stdlib_io) {
-            retry.policy.max_elapsed_ms = @min(retry.policy.max_elapsed_ms, timeout_ms);
+        // custom transport handles `timeout_ms` itself.
+        if (self.transport == .stdlib_io or caller_limit != .none) {
+            retry.policy.max_elapsed_ms = @min(retry.policy.max_elapsed_ms, time_limit.remainingMs(deadline));
         }
         while (true) {
             const result = self.dispatchTransport(arena_alloc, deadline, path, content_type, body) catch |err| {
@@ -211,6 +219,7 @@ pub const OtlpHttpExporter = struct {
             .stdlib_io => transport_mod.httpTransportImpl(
                 arena_alloc,
                 self.io,
+                self.overdue orelse return error.UnsupportedTransport,
                 deadline,
                 self.config.endpoint,
                 wire_headers,
@@ -228,7 +237,7 @@ pub const OtlpHttpExporter = struct {
                 wire_headers,
                 content_type,
                 wire_body,
-                self.config.timeout_ms,
+                @min(self.config.timeout_ms, time_limit.remainingMs(time_limit.current())),
             ),
         };
     }

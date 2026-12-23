@@ -27,10 +27,10 @@
 // signalling pair. Multiple readers on one provider are supported.
 
 const std = @import("std");
+const time_limit = @import("../internal/time_limit.zig");
 const exp = @import("export.zig");
 const sdk_metrics = @import("metrics.zig");
 const config_mod = @import("config.zig");
-const clock_mod = @import("../internal/clock.zig");
 const internal_sync = @import("../internal/sync.zig");
 
 /// Zero-arg `Mutex` used to guard the reader's shutdown / flush
@@ -233,6 +233,8 @@ pub const PeriodicMetricReader = struct {
             // Inline path: run the cycle on the caller's thread so
             // `forceFlush` works even when `start()` hasn't been called.
             self.mu.unlock();
+            const scope = time_limit.start(timeout_ms);
+            defer scope.end();
             try self.collectAndExport();
             return;
         }
@@ -246,21 +248,14 @@ pub const PeriodicMetricReader = struct {
         self.flush_pending = true;
         self.cond.signal();
 
-        const deadline_ns: u64 = timeout_ms * std.time.ns_per_ms;
-        var elapsed_ns: u64 = 0;
-        const start_ns: u64 = nanosNow();
+        const deadline = time_limit.after(timeout_ms);
         while (self.flush_completed_seq < target_seq) {
-            if (timeout_ms == 0) {
-                self.mu.unlock();
-                return error.ExportTimeout;
-            }
-            const remaining: u64 = if (deadline_ns > elapsed_ns) deadline_ns - elapsed_ns else 0;
+            const remaining = time_limit.remainingNs(deadline);
             if (remaining == 0) {
                 self.mu.unlock();
                 return error.ExportTimeout;
             }
             self.cond.timedWait(&self.mu, remaining) catch {};
-            elapsed_ns = nanosNow() - start_ns;
         }
         // Cycle completed. If the worker's export failed during it, surface
         // the captured error rather than reporting success.
@@ -274,6 +269,10 @@ pub const PeriodicMetricReader = struct {
 
     /// Stop the timer thread and shut the exporter down. After this
     /// returns the reader is permanently inert. Idempotent.
+    ///
+    /// Takes up to `time_limit.shutdown_timeout_ms` for a last export. An
+    /// export that is already running ends with its own timeout, and the last
+    /// one is left out if it did time out.
     pub fn shutdown(self: *PeriodicMetricReader) void {
         self.mu.lock();
         if (self.state == .stopped) {
@@ -281,10 +280,13 @@ pub const PeriodicMetricReader = struct {
             return;
         }
         self.state = .stopped;
+        const failed_before = self.failed_exports;
         self.shutdown_requested.store(true, .release);
         self.cond.broadcast();
         self.mu.unlock();
 
+        const scope = time_limit.start(time_limit.shutdown_timeout_ms);
+        defer scope.end();
         if (self.thread) |t| {
             t.join();
             self.thread = null;
@@ -292,7 +294,8 @@ pub const PeriodicMetricReader = struct {
 
         // One last best-effort flush so any final aggregations make it
         // out before the exporter closes.
-        self.collectAndExport() catch {};
+        const timed_out = self.failed_exports > failed_before and self.last_export_error.? == error.Timeout;
+        if (!timed_out) self.collectAndExport() catch {};
         self.exporter.shutdown();
     }
 
@@ -379,12 +382,6 @@ pub const PeriodicMetricReader = struct {
         self.mu.unlock();
     }
 };
-
-/// Read the wall clock as nanoseconds. Used only for `forceFlush`
-/// deadline accounting — no metric data uses this clock.
-fn nanosNow() u64 {
-    return clock_mod.unixNanoNow();
-}
 
 // ----------------------------------------------------------------------
 // Lifecycle, force-flush, prompt-shutdown, idempotent-shutdown, and

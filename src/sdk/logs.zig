@@ -5,6 +5,7 @@
 // correlation. Records flow Logger -> LogProcessor -> LogExporter.
 
 const std = @import("std");
+const time_limit = @import("../internal/time_limit.zig");
 const logs_api = @import("../api/logs.zig");
 const trace_api = @import("../api/trace.zig");
 const ctx_mod = @import("../api/context.zig");
@@ -120,7 +121,11 @@ pub const LoggerProvider = struct {
     }
 
     pub fn deinit(self: *LoggerProvider) void {
-        for (self.processors) |p| p.shutdown();
+        {
+            const scope = time_limit.start(time_limit.shutdown_timeout_ms);
+            defer scope.end();
+            for (self.processors) |p| p.shutdown();
+        }
         self.allocator.free(self.processors);
         if (self.default_processor) |lp| self.allocator.destroy(lp);
         // Free the factory-allocated exporter LAST so processors can
@@ -173,7 +178,9 @@ pub const LoggerProvider = struct {
     }
 
     pub fn forceFlush(self: *LoggerProvider, timeout_ms: u64) !void {
-        for (self.processors) |p| try p.forceFlush(timeout_ms);
+        const scope = time_limit.start(timeout_ms);
+        defer scope.end();
+        for (self.processors) |p| try p.forceFlush(time_limit.remainingMs(time_limit.current()));
     }
 
     pub fn logger(self: *LoggerProvider, scope: trace_api.InstrumentationScope) logs_api.Logger {

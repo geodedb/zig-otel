@@ -104,15 +104,15 @@ pub fn createFromSettings(allocator: std.mem.Allocator, service_name: []const u8
     return r;
 }
 
-/// Combine a percent-encoded list with a literal one that wins for keys in
+/// Combine a percent-encoded list with one from code, which wins for keys in
 /// both. Returns a percent-encoded list owned by the caller.
-pub fn mergeAttributes(allocator: std.mem.Allocator, configured: []const u8, code: []const u8) ![]u8 {
+pub fn mergeAttributes(allocator: std.mem.Allocator, configured: []const u8, code: []const u8, code_encoding: Encoding) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var merged: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
     for (try decodePairs(a, configured, .percent)) |pair| try merged.put(a, pair.key, pair.value);
-    for (try decodePairs(a, code, .literal)) |pair| try merged.put(a, pair.key, pair.value);
+    for (try decodePairs(a, code, code_encoding)) |pair| try merged.put(a, pair.key, pair.value);
 
     var out: std.ArrayList(u8) = .empty;
     for (merged.keys(), merged.values(), 0..) |key, value, i| {

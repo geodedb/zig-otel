@@ -111,10 +111,16 @@ environment. `resolve` cannot tell a value that equals its default from one
 left out, so such a value needs an entry in `Config.explicit`
 (`test/config_precedence.zig`).
 
-After `OTEL_EXPORTER_OTLP_TIMEOUT` the caller goes on, and the socket is shut
-down to end the request's thread. That thread can last longer while a name
-lookup or connect is pending, and on Windows until the peer closes the
-connection. At most 16 such threads exist; further exports then fail at once.
+After `OTEL_EXPORTER_OTLP_TIMEOUT` the export fails and its connection is
+closed. Only a lookup of the host name cannot be interrupted: its thread stays
+until the system gives up. An exporter with 16 such threads warns once, and
+drops telemetry without trying to send it until one of them ends. The limit is
+separate for each exporter, so a broken trace endpoint does not stop logs.
+
+`forceFlush(timeout_ms)` limits all exports of a provider together. Shutdown
+takes up to 5 seconds, plus what is left of the timeout of an export already
+running, and does not repeat an export that timed out
+(`test/time_limits.zig`).
 
 Not read at all: attribute, span, event, link and log record limits
 (`OTEL_ATTRIBUTE_*`, `OTEL_SPAN_*`, `OTEL_EVENT_*`, `OTEL_LINK_*`,

@@ -839,6 +839,14 @@ fn setMetricInterval(cfg: *Config, ms: u64) void {
     cfg.metric_reader.interval_configured = true;
 }
 
+/// True for a missing value too. In YAML, null means not set.
+fn isYamlNull(value: []const u8) bool {
+    for ([_][]const u8{ "", "~", "null", "Null", "NULL" }) |spelling| {
+        if (std.mem.eql(u8, value, spelling)) return true;
+    }
+    return false;
+}
+
 /// A `sampler_arg` from YAML, already unquoted. Unlike the environment
 /// variable, a wrong value in a file is an error; `validate` checks its range.
 fn parseYamlRatio(value: []const u8) error{InvalidConfig}!f64 {
@@ -947,8 +955,7 @@ fn applyTraceKey(cfg: *Config, allocator: std.mem.Allocator, key: []const u8, va
     if (std.mem.eql(u8, key, "sampler")) {
         applySampler(cfg, unquote(value));
     } else if (std.mem.eql(u8, key, "sampler_arg")) {
-        // YAML reads a missing value as null, which means not set.
-        if (value.len > 0) cfg.traces.sampler_arg = try parseYamlRatio(unquote(value));
+        if (!isYamlNull(value)) cfg.traces.sampler_arg = try parseYamlRatio(unquote(value));
     } else if (std.mem.eql(u8, key, "exporter")) {
         cfg.traces.exporter = ExporterKind.fromString(unquote(value));
     } else if (std.mem.eql(u8, key, "endpoint")) {
@@ -1027,12 +1034,14 @@ fn override(dst: anytype, value: @TypeOf(dst.*), default: @TypeOf(dst.*), explic
 /// among them wins over the configured service name, like any value from code,
 /// and `o.service_name` wins over both.
 fn overrideResource(cfg: *Config, allocator: std.mem.Allocator, o: Config) !void {
-    if (o.resource_attributes.len > 0 and try resource_mod.checkAttributes(allocator, o.resource_attributes, .literal)) {
-        const merged = try resource_mod.mergeAttributes(allocator, cfg.resource_attributes, o.resource_attributes);
+    // `o` can itself come from `resolve`.
+    const encoding = o.resourceAttributesEncoding();
+    if (o.resource_attributes.len > 0 and try resource_mod.checkAttributes(allocator, o.resource_attributes, encoding)) {
+        const merged = try resource_mod.mergeAttributes(allocator, cfg.resource_attributes, o.resource_attributes, encoding);
         defer allocator.free(merged);
         try setOwnedString(&cfg.resource_attributes, &cfg.resource_attributes_owned, allocator, merged);
 
-        if (try resource_mod.findAttribute(allocator, o.resource_attributes, .literal, semconv.service_name)) |name| {
+        if (try resource_mod.findAttribute(allocator, o.resource_attributes, encoding, semconv.service_name)) |name| {
             defer allocator.free(name);
             if (name.len > 0) try setOwnedString(&cfg.service_name, &cfg.service_name_owned, allocator, name);
         }

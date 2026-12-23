@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `sdk.resource.fromSettings` (ENG-8138).
 - `Config.explicit` lists settings in code that win over the environment and
   YAML although they equal their default (ENG-8138).
+- `MetricReaderConfig.interval_configured`, set when an export interval was
+  configured, and `PeriodicMetricReader.stack_size` for the reader's thread
+  (ENG-8138).
 
 ### Changed
 
@@ -47,9 +50,20 @@ one more resource attribute, `service.name`.
   collector can delay a log record, flush or `deinit` by up to
   `OTEL_EXPORTER_OTLP_TIMEOUT` (default 10 seconds) per export.
 - OTLP/HTTP exports end after `OtlpConfig.timeout_ms`, also for exporters set
-  up in code. The request runs on its own thread and on the SDK's `Io`;
+  up in code. The request runs on its own thread and on an `Io` of the SDK;
   `OtlpHttpExporter.io` only enables sending. Single-threaded builds have no
   time limit, and exporters built from configuration do not send there.
+- If the lookup of a host name outlasts the timeout, its thread stays until
+  the system gives up. With 16 of them, an exporter warns once and drops
+  telemetry until one ends. Other exporters are not affected.
+- `OtlpHttpExporter.deinit` now releases memory and has to be called.
+- `forceFlush(timeout_ms)` limits all exports of a provider together. When the
+  time is up it returns `error.ExportTimeout`, also in builds without
+  `-Dotel_use_devnw_pool`, and the spans it did not reach stay queued. A
+  timeout of 0 therefore exports nothing.
+- Shutting down a provider takes up to 5 seconds for the remaining telemetry
+  and does not try again after an export that timed out; the rest is dropped.
+  An export that is already running still has its own timeout.
 - Every field of the `Config` passed to `resolve` that differs from its
   default overrides the environment and YAML. Before, the metric and log
   endpoints, protocol, headers, timeouts, batch settings, propagator and log
@@ -72,6 +86,8 @@ one more resource attribute, `service.name`.
 - `OTEL_BSP_MAX_EXPORT_BATCH_SIZE=0` no longer hangs `forceFlush` (ENG-8138).
 - Building a provider no longer leaks when an allocation fails (ENG-8138).
 - `PeriodicMetricReader.start` can be repeated after it failed (ENG-8138).
+- `TracerProvider.deinit` no longer returns queued spans to a pool that was
+  already freed (ENG-8138).
 - Creating metric instruments while another thread collects is safe
   (ENG-8138).
 - A propagator list in `OTEL_PROPAGATORS` is kept in `Config`; without the

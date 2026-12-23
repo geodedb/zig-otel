@@ -6,6 +6,7 @@
 // `collect()`).
 
 const std = @import("std");
+const time_limit = @import("../internal/time_limit.zig");
 const build_options = @import("build_options");
 const metrics_api = @import("../api/metrics.zig");
 const attrs_mod = @import("../internal/attributes.zig");
@@ -249,6 +250,8 @@ pub const MeterProvider = struct {
     }
 
     pub fn deinit(self: *MeterProvider) void {
+        const scope = time_limit.start(time_limit.shutdown_timeout_ms);
+        defer scope.end();
         for (self.config.readers) |r| r.shutdownFn(r.ctx);
         // Joins the reader's thread and exports what is pending, so it has
         // to happen while the instruments and the exporter are alive.
@@ -357,10 +360,12 @@ pub const MeterProvider = struct {
     }
 
     pub fn forceFlush(self: *MeterProvider, timeout_ms: u64) !void {
-        for (self.config.readers) |r| try r.forceFlushFn(r.ctx, timeout_ms);
+        const scope = time_limit.start(timeout_ms);
+        defer scope.end();
+        for (self.config.readers) |r| try r.forceFlushFn(r.ctx, time_limit.remainingMs(time_limit.current()));
         if (self.owned_reader) |r| {
             r.attach(self);
-            try r.forceFlush(timeout_ms);
+            try r.forceFlush(time_limit.remainingMs(time_limit.current()));
         }
     }
 

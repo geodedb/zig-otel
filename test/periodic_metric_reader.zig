@@ -419,3 +419,50 @@ test "PeriodicMetricReader: a failed start can be repeated" {
     try reader.start();
     try ce.awaited_seen.waitTimeout(testIo(), .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } });
 }
+
+/// Its first export runs into a timeout, but only once shutdown has begun.
+const TimingOutExporter = struct {
+    reader: *otel.sdk.periodic_metric_reader.PeriodicMetricReader = undefined,
+    entered: std.Io.Event = .unset,
+    calls: std.atomic.Value(u32) = .init(0),
+
+    fn metricExporter(self: *TimingOutExporter) exp.MetricExporter {
+        return .{
+            .ctx = self,
+            .exportFn = exportMetrics,
+            .shutdownFn = CountingExporter.shutdownFn,
+            .forceFlushFn = CountingExporter.forceFlushFn,
+        };
+    }
+
+    fn exportMetrics(ctx: ?*anyopaque, _: []const exp.MetricData) anyerror!exp.SpanExportResult {
+        const self: *TimingOutExporter = @ptrCast(@alignCast(ctx.?));
+        if (self.calls.fetchAdd(1, .acq_rel) > 0) return .success;
+        self.entered.set(testIo());
+        while (!self.reader.shutdown_requested.load(.acquire)) {
+            try std.Io.sleep(testIo(), .fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+};
+
+test "PeriodicMetricReader: shutdown does not wait again for a collector that does not answer" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var mp = try otel.sdk.metrics.MeterProvider.init(std.testing.allocator, .{});
+    defer mp.deinit();
+    const counter = try mp.meter(.{ .name = "slow" }).counter(.{ .name = "work", .kind = .counter });
+    counter.add(1, &.{});
+    var exporter: TimingOutExporter = .{};
+    var reader = try otel.sdk.periodic_metric_reader.PeriodicMetricReader.init(
+        std.testing.allocator,
+        &mp,
+        exporter.metricExporter(),
+        .{ .export_interval_ms = 1 },
+    );
+    defer reader.deinit();
+    exporter.reader = &reader;
+    try reader.start();
+    exporter.entered.waitUncancelable(testIo());
+    reader.shutdown();
+    try std.testing.expectEqual(1, exporter.calls.load(.acquire));
+}

@@ -14,7 +14,6 @@ const metrics_api = @import("../api/metrics.zig");
 const logs_api = @import("../api/logs.zig");
 const attrs_mod = @import("../internal/attributes.zig");
 const Resource = @import("resource.zig").Resource;
-const clock_mod = @import("../internal/clock.zig");
 const build_options = @import("build_options");
 
 // Comptime-conditional thread-pool import. Mirrors the slog/metrics
@@ -790,15 +789,16 @@ pub const RetryState = struct {
     /// calling thread for that backoff. Returns `true` when the caller
     /// should continue the retry loop, `false` when the budget is
     /// exhausted (in which case the caller should return
-    /// `error.RetryExhausted`). Does not sleep on the exhaustion path.
+    /// `error.RetryExhausted`). Does not sleep on the exhaustion path, nor
+    /// when the backoff would use up the time limit of the calling thread.
     // fips-exempt: non-security — retry-backoff jitter (see nextBackoff).
     pub fn shouldRetry(self: *RetryState, prng: *std.Random.DefaultPrng) bool {
         self.attempt += 1;
         const backoff_ns = nextBackoff(self.policy, self.attempt, prng);
         self.elapsed_ms += backoff_ns / std.time.ns_per_ms;
         if (self.attempt >= self.max_attempts or self.elapsed_ms >= self.policy.max_elapsed_ms) return false;
-        clock_mod.sleepNs(backoff_ns);
-        return true;
+        if (backoff_ns >= time_limit.remainingNs(time_limit.current())) return false;
+        return time_limit.sleep(backoff_ns);
     }
 };
 
@@ -821,4 +821,33 @@ test "retry state honors max_attempts" {
     try std.testing.expect(st.shouldRetry(&prng));
     try std.testing.expect(!st.shouldRetry(&prng));
     try std.testing.expectEqual(@as(u32, 2), st.attempt);
+}
+
+test "a retry is not waited for when the pause does not fit into the time left" {
+    // fips-exempt: non-security — deterministic test PRNG.
+    var prng = std.Random.DefaultPrng.init(1);
+    const scope = time_limit.start(20_000);
+    defer scope.end();
+    var st: RetryState = .{ .policy = .{ .initial_backoff_ms = 20_000_000, .max_backoff_ms = 20_000_000, .max_elapsed_ms = std.math.maxInt(u64) } };
+    try std.testing.expect(!st.shouldRetry(&prng));
+    try std.testing.expect(!time_limit.hasPassed(time_limit.current()));
+}
+
+test "a pause between retries ends with the time limit" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var deadline: time_limit.Deadline = .{};
+    const scope = time_limit.follow(&deadline);
+    defer scope.end();
+    const Shutdown = struct {
+        fn run(shared: *time_limit.Deadline) void {
+            _ = time_limit.sleep(50 * std.time.ns_per_ms);
+            shared.shorten(time_limit.after(0));
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Shutdown.run, .{&deadline});
+    defer thread.join();
+    // fips-exempt: non-security — deterministic test PRNG.
+    var prng = std.Random.DefaultPrng.init(1);
+    var st: RetryState = .{ .policy = .{ .initial_backoff_ms = 20_000_000, .max_backoff_ms = 20_000_000, .max_elapsed_ms = std.math.maxInt(u64) } };
+    try std.testing.expect(!st.shouldRetry(&prng));
 }

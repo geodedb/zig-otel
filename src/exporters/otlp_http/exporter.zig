@@ -160,8 +160,6 @@ pub const OtlpHttpExporter = struct {
         defer scope.end();
         if (time_limit.hasPassed(time_limit.current())) return error.Timeout;
         var retry: exp.RetryState = .{};
-        // Do not sleep longer between attempts than the export may take.
-        retry.policy.max_elapsed_ms = @min(retry.policy.max_elapsed_ms, time_limit.remainingMs(time_limit.current()));
         while (true) {
             const result = self.dispatchTransport(arena_alloc, path, content_type, body) catch |err| {
                 // Tagged-union dispatch reports network-style failures the
@@ -287,4 +285,31 @@ test "init rejects empty endpoint" {
 
 test "init rejects unsupported scheme" {
     try std.testing.expectError(error.InvalidEndpoint, OtlpHttpExporter.init(std.testing.allocator, .{ .endpoint = "ftp://otel" }));
+}
+
+/// A custom transport that answers slowly and always asks for a retry.
+const BusyTransport = struct {
+    var timeouts: [8]u64 = undefined;
+    var calls: usize = 0;
+
+    fn send(_: std.mem.Allocator, _: []const u8, _: []const u8, _: ?[]const u8, _: []const u8, _: []const u8, timeout_ms: u64) anyerror!TransportResult {
+        timeouts[calls] = timeout_ms;
+        calls += 1;
+        _ = time_limit.sleep(5 * std.time.ns_per_ms);
+        return .{ .status = 503, .body = "" };
+    }
+};
+
+test "each attempt gets only the time that the ones before it left" {
+    var exporter = try OtlpHttpExporter.init(std.testing.allocator, .{ .endpoint = "http://collector.test:4318", .timeout_ms = 20_000 });
+    defer exporter.deinit();
+    exporter.transport = .{ .custom = BusyTransport.send };
+    // fips-exempt: non-security — deterministic test PRNG.
+    exporter.prng = .init(1);
+    BusyTransport.calls = 0;
+    try std.testing.expectError(error.RetryExhausted, exporter.exportSignal(std.testing.allocator, "/v1/traces", "a/b", ""));
+    const timeouts = BusyTransport.timeouts[0..BusyTransport.calls];
+    try std.testing.expect(timeouts.len > 1);
+    try std.testing.expect(timeouts[0] <= 20_000);
+    for (timeouts[0 .. timeouts.len - 1], timeouts[1..]) |earlier, later| try std.testing.expect(later < earlier);
 }

@@ -366,11 +366,16 @@ pub const TracerProvider = struct {
     }
 
     /// Export what is queued. `timeout_ms` limits all of it together; spans
-    /// that were not reached stay queued.
+    /// that were not reached stay queued. Returns the first error of a
+    /// processor after all of them had their turn.
     pub fn forceFlush(self: *TracerProvider, timeout_ms: u64) !void {
         const scope = time_limit.start(timeout_ms);
         defer scope.end();
-        for (self.processors) |p| try p.forceFlush(time_limit.remainingMs(time_limit.current()));
+        var failure: ?anyerror = null;
+        for (self.processors) |p| p.forceFlush(time_limit.remainingMs(time_limit.current())) catch |err| {
+            failure = failure orelse err;
+        };
+        if (failure) |err| return err;
     }
 
     pub fn tracer(self: *TracerProvider, scope: trace_api.InstrumentationScope) trace_api.Tracer {

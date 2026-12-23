@@ -156,17 +156,14 @@ pub const OtlpHttpExporter = struct {
         // Zero cannot mean "no limit": the caller could then block for ever.
         const defaults: OtlpConfig = .{};
         const timeout_ms = if (self.config.timeout_ms == 0) defaults.timeout_ms else self.config.timeout_ms;
-        const caller_limit = time_limit.current();
-        const deadline = time_limit.earliest(time_limit.after(timeout_ms), caller_limit);
-        if (time_limit.hasPassed(deadline)) return error.Timeout;
+        const scope = time_limit.start(timeout_ms);
+        defer scope.end();
+        if (time_limit.hasPassed(time_limit.current())) return error.Timeout;
         var retry: exp.RetryState = .{};
-        // Do not sleep longer between attempts than the export may take. A
-        // custom transport handles `timeout_ms` itself.
-        if (self.transport == .stdlib_io or caller_limit != .none) {
-            retry.policy.max_elapsed_ms = @min(retry.policy.max_elapsed_ms, time_limit.remainingMs(deadline));
-        }
+        // Do not sleep longer between attempts than the export may take.
+        retry.policy.max_elapsed_ms = @min(retry.policy.max_elapsed_ms, time_limit.remainingMs(time_limit.current()));
         while (true) {
-            const result = self.dispatchTransport(arena_alloc, deadline, path, content_type, body) catch |err| {
+            const result = self.dispatchTransport(arena_alloc, path, content_type, body) catch |err| {
                 // Tagged-union dispatch reports network-style failures the
                 // same way the legacy fn-pointer dispatch did: the
                 // classifier filter decides which become retries vs.
@@ -203,7 +200,6 @@ pub const OtlpHttpExporter = struct {
     fn dispatchTransport(
         self: *OtlpHttpExporter,
         arena_alloc: std.mem.Allocator,
-        deadline: std.Io.Timeout,
         path: []const u8,
         content_type: []const u8,
         body: []const u8,
@@ -220,7 +216,6 @@ pub const OtlpHttpExporter = struct {
                 arena_alloc,
                 self.io,
                 self.overdue orelse return error.UnsupportedTransport,
-                deadline,
                 self.config.endpoint,
                 wire_headers,
                 path,
@@ -237,7 +232,7 @@ pub const OtlpHttpExporter = struct {
                 wire_headers,
                 content_type,
                 wire_body,
-                @min(self.config.timeout_ms, time_limit.remainingMs(time_limit.current())),
+                time_limit.remainingMs(time_limit.current()),
             ),
         };
     }

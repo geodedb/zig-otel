@@ -121,8 +121,8 @@ pub fn isRetryableTransportError(err: anyerror) bool {
 /// Returns `error.UnsupportedTransport` when the flag is off or the
 /// caller did not plumb an `io`, preserving the loud-failure contract.
 ///
-/// Returns `error.Timeout` once `deadline` has passed, whatever the request
-/// is waiting for. To make that possible the request runs on its own thread
+/// Returns `error.Timeout` once the time limit of the calling thread has
+/// passed, whatever the request is waiting for. To make that possible the request runs on its own thread
 /// and on an `Io` of the SDK; `io_opt` then only says that sending is wanted.
 /// Single-threaded builds use `io_opt` itself and have no time limit.
 ///
@@ -135,7 +135,6 @@ pub fn httpTransportImpl(
     allocator: std.mem.Allocator,
     io_opt: ?std.Io,
     overdue: *deadline_mod.Overdue,
-    deadline: std.Io.Timeout,
     endpoint: []const u8,
     header_str: ?[]const u8,
     path: []const u8,
@@ -177,7 +176,7 @@ pub fn httpTransportImpl(
     const response = if (builtin.single_threaded)
         try deadline_mod.fetch(allocator, io, request)
     else
-        try deadline_mod.post(overdue, request, deadline);
+        try deadline_mod.post(overdue, request);
 
     // Kept so callers can introspect partial-success info and collector-side
     // error messages without re-issuing the call.

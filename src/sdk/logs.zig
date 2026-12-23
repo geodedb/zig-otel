@@ -180,7 +180,11 @@ pub const LoggerProvider = struct {
     pub fn forceFlush(self: *LoggerProvider, timeout_ms: u64) !void {
         const scope = time_limit.start(timeout_ms);
         defer scope.end();
-        for (self.processors) |p| try p.forceFlush(time_limit.remainingMs(time_limit.current()));
+        var failure: ?anyerror = null;
+        for (self.processors) |p| p.forceFlush(time_limit.remainingMs(time_limit.current())) catch |err| {
+            failure = failure orelse err;
+        };
+        if (failure) |err| return err;
     }
 
     pub fn logger(self: *LoggerProvider, scope: trace_api.InstrumentationScope) logs_api.Logger {

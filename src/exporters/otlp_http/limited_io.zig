@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 DevNW
 //
-// An `Io` for POSIX systems whose TCP operations end at a deadline.
+// An `Io` for POSIX systems whose TCP operations end at the time limit of the
+// calling thread (`internal/time_limit.zig`).
 //
 // `Io.Threaded` in Zig 0.16 has no timeout for connect, read or write. It can
 // cancel them, but by sending SIGIO, which needs a signal handler for the
@@ -30,17 +31,16 @@ const max_addresses = 16;
 pub const LimitedIo = struct {
     threaded: Threaded = .init_single_threaded,
     vtable: std.Io.VTable,
-    deadline: std.Io.Timeout,
     /// Set by `lookup` for the `connect` that follows it.
     connected: ?net.IpAddress.ConnectError!net.Socket = null,
 
-    pub fn init(deadline: std.Io.Timeout) LimitedIo {
+    pub fn init() LimitedIo {
         var vtable = sync.io().vtable.*;
         vtable.netLookup = lookup;
         vtable.netConnectIp = connect;
         vtable.netRead = read;
         vtable.netWrite = write;
-        return .{ .vtable = vtable, .deadline = deadline };
+        return .{ .vtable = vtable };
     }
 
     pub fn deinit(self: *LimitedIo) void {
@@ -88,7 +88,7 @@ fn lookup(
         error.Closed => {},
     }
     if (len == 0) return;
-    self.connected = connectFirst(addresses[0..len], self.deadline);
+    self.connected = connectFirst(addresses[0..len]);
     resolved.putOneUncancelable(io, .{ .address = addresses[0] }) catch |err| switch (err) {
         error.Closed => unreachable, // Only closed by this function.
     };
@@ -105,11 +105,11 @@ fn connect(
         self.connected = null;
         return result;
     }
-    return connectFirst(&.{address.*}, self.deadline);
+    return connectFirst(&.{address.*});
 }
 
 /// Connect to whichever of `addresses` answers first.
-fn connectFirst(addresses: []const net.IpAddress, deadline: std.Io.Timeout) net.IpAddress.ConnectError!net.Socket {
+fn connectFirst(addresses: []const net.IpAddress) net.IpAddress.ConnectError!net.Socket {
     std.debug.assert(addresses.len > 0 and addresses.len <= max_addresses);
     var attempts: [max_addresses]posix.pollfd = undefined;
     var started: usize = 0;
@@ -136,8 +136,7 @@ fn connectFirst(addresses: []const net.IpAddress, deadline: std.Io.Timeout) net.
             continue;
         }
 
-        const wake = if (started < addresses.len) time_limit.earliest(next_start, deadline) else deadline;
-        try pollUntil(attempts[0..started], wake);
+        try pollUntil(attempts[0..started], if (started < addresses.len) next_start else .none);
         for (attempts[0..started], addresses[0..started]) |*attempt, address| {
             if (attempt.fd < 0 or attempt.revents == 0) continue;
             const fd = attempt.fd;
@@ -150,7 +149,7 @@ fn connectFirst(addresses: []const net.IpAddress, deadline: std.Io.Timeout) net.
                 failure = err;
             }
         }
-        if (time_limit.hasPassed(deadline)) return error.Timeout;
+        if (time_limit.hasPassed(time_limit.current())) return error.Timeout;
     }
 }
 
@@ -213,10 +212,11 @@ fn connectError(err: posix.E) net.IpAddress.ConnectError {
     };
 }
 
-/// Wait until one of `fds` is ready, a signal arrives or `deadline` passes.
-/// Without events, `revents` is 0.
-fn pollUntil(fds: []posix.pollfd, deadline: std.Io.Timeout) error{ SystemResources, Unexpected }!void {
-    const timeout = std.math.lossyCast(i32, time_limit.remainingMs(deadline));
+/// Wait until one of `fds` is ready or `wake` or the time limit passes. May
+/// return earlier. Without events, `revents` is 0.
+fn pollUntil(fds: []posix.pollfd, wake: std.Io.Timeout) error{ SystemResources, Unexpected }!void {
+    const next = time_limit.nextCheck(time_limit.earliest(wake, time_limit.current()));
+    const timeout = std.math.lossyCast(i32, time_limit.remainingMs(next));
     switch (posix.errno(posix.system.poll(fds.ptr, @intCast(fds.len), timeout))) {
         .SUCCESS => {},
         .INTR => for (fds) |*fd| {
@@ -227,29 +227,28 @@ fn pollUntil(fds: []posix.pollfd, deadline: std.Io.Timeout) error{ SystemResourc
     }
 }
 
-fn waitReady(fd: posix.socket_t, events: i16, deadline: std.Io.Timeout) error{ Timeout, SystemResources, Unexpected }!void {
+fn waitReady(fd: posix.socket_t, events: i16) error{ Timeout, SystemResources, Unexpected }!void {
     var fds = [1]posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
     while (true) {
-        try pollUntil(&fds, deadline);
+        try pollUntil(&fds, .none);
         if (fds[0].revents != 0) return;
-        if (time_limit.hasPassed(deadline)) return error.Timeout;
+        if (time_limit.hasPassed(time_limit.current())) return error.Timeout;
     }
 }
 
 /// `Io.VTable.netRead`. Fills the first buffer only, which is allowed.
-fn read(userdata: ?*anyopaque, fd: net.Socket.Handle, data: [][]u8) net.Stream.Reader.Error!usize {
-    const deadline = LimitedIo.from(userdata).deadline;
+fn read(_: ?*anyopaque, fd: net.Socket.Handle, data: [][]u8) net.Stream.Reader.Error!usize {
     const buf = for (data) |buf| {
         if (buf.len > 0) break buf;
     } else return 0;
     while (true) {
         // First, so that a server sending byte by byte cannot go on for ever.
-        if (time_limit.hasPassed(deadline)) return error.Timeout;
+        if (time_limit.hasPassed(time_limit.current())) return error.Timeout;
         const rc = posix.system.recvfrom(fd, buf.ptr, buf.len, 0, null, null);
         switch (posix.errno(rc)) {
             .SUCCESS => return @intCast(rc),
             .INTR => {},
-            .AGAIN => try waitReady(fd, posix.POLL.IN, deadline),
+            .AGAIN => try waitReady(fd, posix.POLL.IN),
             .CONNRESET => return error.ConnectionResetByPeer,
             .TIMEDOUT => return error.Timeout,
             .NOTCONN => return error.SocketUnconnected,
@@ -262,13 +261,12 @@ fn read(userdata: ?*anyopaque, fd: net.Socket.Handle, data: [][]u8) net.Stream.R
 /// `Io.VTable.netWrite`. Sends the last buffer at most once, however often it
 /// is to be repeated; the caller continues from the returned length.
 fn write(
-    userdata: ?*anyopaque,
+    _: ?*anyopaque,
     fd: net.Socket.Handle,
     header: []const u8,
     data: []const []const u8,
     splat: usize,
 ) net.Stream.Writer.Error!usize {
-    const deadline = LimitedIo.from(userdata).deadline;
     var vectors: [8]posix.iovec_const = undefined;
     var len: usize = 0;
     append(&vectors, &len, header);
@@ -287,12 +285,12 @@ fn write(
     // Writers have no `error.Timeout`; `deadline.zig` checks the time itself.
     const timeout_error = error.ConnectionResetByPeer;
     while (true) {
-        if (time_limit.hasPassed(deadline)) return timeout_error;
+        if (time_limit.hasPassed(time_limit.current())) return timeout_error;
         const rc = posix.system.sendmsg(fd, &message, posix.MSG.NOSIGNAL);
         switch (posix.errno(rc)) {
             .SUCCESS => return @intCast(rc),
             .INTR => {},
-            .AGAIN => waitReady(fd, posix.POLL.OUT, deadline) catch |err| switch (err) {
+            .AGAIN => waitReady(fd, posix.POLL.OUT) catch |err| switch (err) {
                 error.Timeout => return timeout_error,
                 else => |e| return e,
             },
@@ -317,6 +315,12 @@ fn closeSocket(fd: posix.socket_t) void {
     _ = posix.system.close(fd);
 }
 
+fn connectWithin(addresses: []const net.IpAddress, timeout_ms: u64) !net.Socket {
+    const scope = time_limit.start(timeout_ms);
+    defer scope.end();
+    return connectFirst(addresses);
+}
+
 test "an address that does not answer does not hold up the others" {
     // Linux drops connection attempts to a listener with a full queue.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
@@ -332,11 +336,11 @@ test "an address that does not answer does not hold up the others" {
     defer for (fill) |fd| closeSocket(fd);
 
     const silent_address = silent.socket.address;
-    const socket = try connectFirst(&.{ silent_address, working.socket.address }, time_limit.after(60_000));
+    const socket = try connectWithin(&.{ silent_address, working.socket.address }, 60_000);
     defer closeSocket(socket.handle);
     try std.testing.expectEqual(working.socket.address.getPort(), socket.address.getPort());
 
-    try std.testing.expectError(error.Timeout, connectFirst(&.{ silent_address, silent_address }, time_limit.after(400)));
+    try std.testing.expectError(error.Timeout, connectWithin(&.{ silent_address, silent_address }, 400));
 }
 
 test "a refused address is followed by the next one" {
@@ -349,8 +353,8 @@ test "a refused address is followed by the next one" {
     var working = try any.listen(io, .{});
     defer working.deinit(io);
 
-    const socket = try connectFirst(&.{ refused, working.socket.address }, time_limit.after(60_000));
+    const socket = try connectWithin(&.{ refused, working.socket.address }, 60_000);
     defer closeSocket(socket.handle);
     try std.testing.expectEqual(working.socket.address.getPort(), socket.address.getPort());
-    try std.testing.expectError(error.ConnectionRefused, connectFirst(&.{refused}, time_limit.after(60_000)));
+    try std.testing.expectError(error.ConnectionRefused, connectWithin(&.{refused}, 60_000));
 }

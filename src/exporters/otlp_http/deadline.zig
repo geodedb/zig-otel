@@ -3,22 +3,42 @@
 //
 // One HTTP request that cannot hold the caller past a deadline.
 //
-// `std.http.Client` in Zig 0.16 has no usable limit: a connect timeout panics
-// ("TODO"), and a socket receive timeout is treated as a programming error.
-// So the request runs on a thread of its own with a limited `Io`, and the
-// caller waits only until the deadline.
+// Deadlines of an export, from the outside in. Each is a limit of the thread
+// (`internal/time_limit.zig`), so the earliest one is in force:
 //
-// The thread ends at the deadline too:
+//   forceFlush(timeout)   sets a limit for its own thread.
+//   shutdown              brings forward the `Deadline` of its processor or
+//                         metric reader. Every thread that exports for them
+//                         follows it: the caller of forceFlush, the thread
+//                         that ended a span, the workers and the timer of the
+//                         pool, the thread of the reader.
+//   exportSignal          adds the timeout of the exporter, for all attempts
+//                         and the pauses between them.
+//   post (this file)      runs one attempt on a thread of its own and waits
+//                         for it within these limits. When it gives up, it
+//                         brings forward the `Deadline` of the job.
+//   LimitedIo, cancel     follow the job's deadline on the request's thread
+//                         and end connect, TLS, writing and reading.
 //
-//   - On POSIX systems through `LimitedIo`, whose TCP operations have a limit.
-//   - On Windows by canceling the request, which `Io.Threaded` can do there
-//     without signals. It also connects to several addresses at once.
+// Only the threads that export differ with and without the thread pool.
 //
-// Only a name lookup can last longer, until the system gives up. The thread
-// shares nothing with the caller except a reference-counted `Job` that holds
-// copies of the request, so the caller may free everything meanwhile,
-// including its exporter. `Overdue` limits how many such threads an exporter
-// can leave behind.
+// Ownership: a queue owns its spans until an export takes a batch, and the
+// export gives them back to the provider when it ends, sent or not. Shutdown
+// therefore stops the timer and the workers, waits for the exports that run
+// elsewhere, and drops what is left in the queue. After that no thread refers
+// to the spans, the processor or the exporter.
+//
+// The thread of a request is the exception, because a name lookup cannot be
+// interrupted. It shares nothing with the caller but a reference-counted
+// `Job` with copies of the request, so the caller may free everything
+// meanwhile, including its exporter. `Overdue` limits how many such threads
+// an exporter can leave behind.
+//
+// The request needs a thread because `std.http.Client` in Zig 0.16 has no
+// usable limit: a connect timeout panics ("TODO"), and a socket receive
+// timeout is treated as a programming error. `LimitedIo` ends it on POSIX
+// systems; on Windows it is canceled, which `Io.Threaded` can do there
+// without signals. That also connects to several addresses at once.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -102,16 +122,16 @@ const Mechanism = enum {
     const native: Mechanism = if (builtin.os.tag == .windows) .cancel else .limited_io;
 };
 
-/// POST `request` and return the response, or `error.Timeout` once `deadline`
-/// has passed. Not for single-threaded builds.
-pub fn post(overdue: *Overdue, request: Request, deadline: std.Io.Timeout) !Response {
-    return postWith(.native, overdue, request, deadline);
+/// POST `request` and return the response, or `error.Timeout` once the limit
+/// of the calling thread has passed. Not for single-threaded builds.
+pub fn post(overdue: *Overdue, request: Request) !Response {
+    return postWith(.native, overdue, request);
 }
 
-fn postWith(comptime mechanism: Mechanism, overdue: *Overdue, request: Request, deadline: std.Io.Timeout) !Response {
-    if (time_limit.hasPassed(deadline) or overdue.atLimit()) return error.Timeout;
+fn postWith(comptime mechanism: Mechanism, overdue: *Overdue, request: Request) !Response {
+    if (time_limit.hasPassed(time_limit.current()) or overdue.atLimit()) return error.Timeout;
 
-    const job = try Job.create(overdue, request, deadline);
+    const job = try Job.create(overdue, request);
     defer job.release();
     const thread = std.Thread.spawn(.{}, Job.run, .{ job, mechanism }) catch |err| {
         job.release();
@@ -119,7 +139,7 @@ fn postWith(comptime mechanism: Mechanism, overdue: *Overdue, request: Request, 
     };
     thread.detach();
 
-    return if (time_limit.waitUntil(&job.finished, deadline)) job.outcome else job.abandon();
+    return if (time_limit.waitUntil(&job.finished, .none)) job.outcome else job.abandon();
 }
 
 /// `post` on the calling thread and without a time limit.
@@ -157,7 +177,8 @@ const Job = struct {
     references: std.atomic.Value(u8) = .init(2),
     overdue: *Overdue,
     request: Request,
-    deadline: std.Io.Timeout,
+    /// The caller's limit. The caller brings it forward when it gives up.
+    deadline: time_limit.Deadline,
     finished: std.Io.Event = .unset,
 
     /// Guards the fields below.
@@ -165,7 +186,7 @@ const Job = struct {
     abandoned: bool = false,
     outcome: anyerror!Response = error.Timeout,
 
-    fn create(overdue: *Overdue, request: Request, deadline: std.Io.Timeout) !*Job {
+    fn create(overdue: *Overdue, request: Request) !*Job {
         // Not the caller's allocator, which may be gone before the thread is.
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         errdefer arena.deinit();
@@ -182,7 +203,7 @@ const Job = struct {
         };
         const job = try a.create(Job);
         _ = overdue.references.fetchAdd(1, .monotonic);
-        job.* = .{ .arena = arena, .overdue = overdue, .request = copy, .deadline = deadline };
+        job.* = .{ .arena = arena, .overdue = overdue, .request = copy, .deadline = .init(time_limit.current()) };
         return job;
     }
 
@@ -195,6 +216,8 @@ const Job = struct {
 
     fn run(job: *Job, comptime mechanism: Mechanism) void {
         defer job.release();
+        const scope = time_limit.follow(&job.deadline);
+        defer scope.end();
         const outcome = switch (mechanism) {
             .limited_io => job.fetchLimited(),
             .cancel => job.fetchCancelable(),
@@ -204,7 +227,7 @@ const Job = struct {
         defer job.mutex.unlock();
         // An operation that ran out of time fails with the error of its layer.
         const failed = if (outcome) |response| response.body_failed else |_| true;
-        job.outcome = if (failed and time_limit.hasPassed(job.deadline)) error.Timeout else outcome;
+        job.outcome = if (failed and time_limit.hasPassed(time_limit.current())) error.Timeout else outcome;
         if (job.abandoned) _ = job.overdue.count.fetchSub(1, .acq_rel);
         job.finished.set(sync.io());
     }
@@ -216,12 +239,13 @@ const Job = struct {
         defer job.mutex.unlock();
         if (job.finished.isSet()) return job.outcome;
         job.abandoned = true;
+        job.deadline.shorten(time_limit.after(0));
         _ = job.overdue.count.fetchAdd(1, .acq_rel);
         return error.Timeout;
     }
 
     fn fetchLimited(job: *Job) anyerror!Response {
-        var limited: LimitedIo = .init(job.deadline);
+        var limited: LimitedIo = .init();
         defer limited.deinit();
         return fetch(job.arena.allocator(), limited.io(), job.request);
     }
@@ -232,7 +256,7 @@ const Job = struct {
         const io = threaded.io();
         var fetched: std.Io.Event = .unset;
         var request = try io.concurrent(fetchAndSet, .{ job, io, &fetched });
-        _ = time_limit.waitUntil(&fetched, job.deadline);
+        _ = time_limit.waitUntil(&fetched, .none);
         // Has no effect on a request that is complete.
         return request.cancel(io);
     }
@@ -272,7 +296,13 @@ fn expectAllEnded(overdue: *Overdue) !void {
 
 fn postTo(comptime mechanism: Mechanism, overdue: *Overdue, server: *ScriptedServer, timeout_ms: u64) !Response {
     const request: Request = .{ .url = try server.url(), .headers = &.{}, .body = testing_server.request_body };
-    return postWith(mechanism, overdue, request, time_limit.after(timeout_ms));
+    return postWithin(mechanism, overdue, request, timeout_ms);
+}
+
+fn postWithin(comptime mechanism: Mechanism, overdue: *Overdue, request: Request, timeout_ms: u64) !Response {
+    const scope = time_limit.start(timeout_ms);
+    defer scope.end();
+    return postWith(mechanism, overdue, request);
 }
 
 test "a response body that stalls ends the request at its deadline" {
@@ -343,10 +373,33 @@ test "a silent server cannot hold the caller or the thread, before or during TLS
         defer overdue.release();
         for (cases) |case| {
             const request: Request = .{ .url = try server.url(case.scheme), .headers = &.{}, .body = case.body };
-            try std.testing.expectError(error.Timeout, postWith(mechanism, overdue, request, time_limit.after(300)));
+            try std.testing.expectError(error.Timeout, postWithin(mechanism, overdue, request, 300));
         }
         try expectAllEnded(overdue);
     }
+}
+
+test "a request ends soon after its caller gave up" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var server = try SilentServer.init();
+    defer server.listener.deinit(sync.io());
+    const overdue = try Overdue.create();
+    defer overdue.release();
+    var deadline: time_limit.Deadline = .{};
+    const scope = time_limit.follow(&deadline);
+    defer scope.end();
+    const Shutdown = struct {
+        fn run(shared: *time_limit.Deadline) void {
+            _ = time_limit.sleep(100 * std.time.ns_per_ms);
+            shared.shorten(time_limit.after(0));
+        }
+    };
+    // The request starts without any limit.
+    const thread = try std.Thread.spawn(.{}, Shutdown.run, .{&deadline});
+    defer thread.join();
+    const request: Request = .{ .url = try server.url("http"), .headers = &.{}, .body = "" };
+    try std.testing.expectError(error.Timeout, post(overdue, request));
+    try expectAllEnded(overdue);
 }
 
 /// Sends SIGUSR1 to one thread again and again.
@@ -386,10 +439,11 @@ test "signals do not end the wait before the deadline" {
     defer server.listener.deinit(sync.io());
     const overdue = try Overdue.create();
     defer overdue.release();
-    const deadline = time_limit.after(500);
+    const scope = time_limit.start(500);
+    defer scope.end();
     const request: Request = .{ .url = try server.url("http"), .headers = &.{}, .body = "" };
-    try std.testing.expectError(error.Timeout, post(overdue, request, deadline));
-    try std.testing.expect(time_limit.hasPassed(deadline));
+    try std.testing.expectError(error.Timeout, post(overdue, request));
+    try std.testing.expect(time_limit.hasPassed(time_limit.current()));
 }
 
 test "overdue requests of one exporter do not stop another" {
@@ -413,13 +467,13 @@ test "overdue requests of one exporter do not stop another" {
     stuck.reported.store(true, .release);
     const other = try Overdue.create();
     defer other.release();
-    try std.testing.expectError(error.Timeout, post(stuck, request, time_limit.after(60_000)));
-    try std.testing.expectError(error.ConnectionRefused, post(other, request, time_limit.after(60_000)));
+    try std.testing.expectError(error.Timeout, postWithin(.native, stuck, request, 60_000));
+    try std.testing.expectError(error.ConnectionRefused, postWithin(.native, other, request, 60_000));
 }
 
 test "a passed deadline sends nothing" {
     const overdue = try Overdue.create();
     defer overdue.release();
     const request: Request = .{ .url = "http://127.0.0.1:9/", .headers = &.{}, .body = "" };
-    try std.testing.expectError(error.Timeout, post(overdue, request, time_limit.after(0)));
+    try std.testing.expectError(error.Timeout, postWithin(.native, overdue, request, 0));
 }

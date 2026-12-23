@@ -56,8 +56,9 @@ pub const Context = struct {
 
     pub fn withBaggage(self: Context, baggage: Baggage) Context {
         var c = self;
-        // The caller owns `baggage`; the Context borrows its address.
-        c.baggage = &storageOf(baggage);
+        // The caller owns `baggage`; the Context borrows a thread-local
+        // copy that the next `withBaggage` on this thread overwrites.
+        c.baggage = storageOf(baggage);
         return c;
     }
 
@@ -147,6 +148,14 @@ test "withSpanContext stores the context" {
     const got = c.activeSpanContext().?;
     try std.testing.expectEqualSlices(u8, sc.trace_id.bytes[0..], got.trace_id.bytes[0..]);
     try std.testing.expect(got.flags.sampled);
+}
+
+test "withBaggage exposes the given baggage" {
+    var bag = Baggage.init(std.testing.allocator);
+    defer bag.deinit();
+    try bag.put("user.id", "u-1", null);
+    const c = Context.empty().withBaggage(bag);
+    try std.testing.expectEqualStrings("u-1", c.activeBaggage().?.get("user.id").?);
 }
 
 test "withBaggageRef preserves caller-owned baggage" {

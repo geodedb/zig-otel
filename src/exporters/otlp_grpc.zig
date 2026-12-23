@@ -513,6 +513,7 @@ test "C-2: checkExportPreconditions allows http endpoint" {
     var exporter = try OtlpGrpcExporter.init(std.testing.allocator, .{
         .endpoint = "http://127.0.0.1:4317",
         .protocol = .grpc,
+        .allow_loopback = true,
     });
     defer exporter.deinit();
     try exporter.checkExportPreconditions();
@@ -522,6 +523,7 @@ test "C-3: checkExportPreconditions refuses non-empty headers" {
     var exporter = try OtlpGrpcExporter.init(std.testing.allocator, .{
         .endpoint = "http://127.0.0.1:4317",
         .protocol = .grpc,
+        .allow_loopback = true,
         .headers = "Authorization=Bearer x",
     });
     defer exporter.deinit();
@@ -538,6 +540,7 @@ test "expSpans returns UnsupportedTransport when flag off" {
     var exporter = try OtlpGrpcExporter.init(std.testing.allocator, .{
         .endpoint = "http://127.0.0.1:4317",
         .protocol = .grpc,
+        .allow_loopback = true,
     });
     defer exporter.deinit();
 

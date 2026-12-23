@@ -6,9 +6,13 @@
 // and shared by reference across the SDK.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const attrs = @import("../internal/attributes.zig");
 const semconv = @import("../generated/semconv.zig");
 const build_options = @import("build_options");
+const environ_mod = @import("../internal/environ.zig");
+
+const EnvMap = std.process.Environ.Map;
 
 pub const Resource = struct {
     attributes: attrs.AttributeSet,
@@ -59,28 +63,37 @@ pub fn defaultResource(allocator: std.mem.Allocator) !Resource {
 
 /// Reads `service.name` from `OTEL_SERVICE_NAME` and the resource attrs
 /// list from `OTEL_RESOURCE_ATTRIBUTES`. Missing vars produce an empty
-/// resource.
+/// resource. Reads the live process environment; where that is not
+/// possible (see `sdk.config.resolve`) detection returns
+/// `error.EnvironmentUnavailable`, and `envMapDetector` is the alternative.
 pub fn envDetector() Detector {
     return .{ .ctx = null, .detectFn = envDetect };
 }
 
+/// `envDetector` over an environment supplied by the caller. `env_map` must
+/// outlive the returned detector.
+pub fn envMapDetector(env_map: *const EnvMap) Detector {
+    return .{ .ctx = @constCast(env_map), .detectFn = envMapDetect };
+}
+
 fn envDetect(_: ?*anyopaque, allocator: std.mem.Allocator) anyerror!Resource {
+    var env_map = try environ_mod.capture(allocator);
+    defer env_map.deinit();
+    return resourceFromEnvMap(allocator, &env_map);
+}
+
+fn envMapDetect(ctx: ?*anyopaque, allocator: std.mem.Allocator) anyerror!Resource {
+    const env_map: *const EnvMap = @ptrCast(@alignCast(ctx.?));
+    return resourceFromEnvMap(allocator, env_map);
+}
+
+fn resourceFromEnvMap(allocator: std.mem.Allocator, env_map: *const EnvMap) !Resource {
     var r = Resource.init(allocator);
     errdefer r.deinit();
-    if (std.process.getEnvVarOwned(allocator, "OTEL_SERVICE_NAME")) |val| {
-        defer allocator.free(val);
-        try r.attributes.putString(semconv.service_name, val);
-    } else |err| switch (err) {
-        error.EnvironmentVariableNotFound => {},
-        else => return err,
-    }
-    if (std.process.getEnvVarOwned(allocator, "OTEL_RESOURCE_ATTRIBUTES")) |val| {
-        defer allocator.free(val);
-        try parseResourceAttributes(&r, val);
-    } else |err| switch (err) {
-        error.EnvironmentVariableNotFound => {},
-        else => return err,
-    }
+    if (env_map.get("OTEL_RESOURCE_ATTRIBUTES")) |val| try parseResourceAttributes(&r, val);
+    // Applied last: the spec gives OTEL_SERVICE_NAME precedence over a
+    // service.name listed in OTEL_RESOURCE_ATTRIBUTES.
+    if (env_map.get("OTEL_SERVICE_NAME")) |val| try r.attributes.putString(semconv.service_name, val);
     return r;
 }
 
@@ -103,11 +116,19 @@ pub fn processDetector() Detector {
 fn processDetect(_: ?*anyopaque, allocator: std.mem.Allocator) anyerror!Resource {
     var r = Resource.init(allocator);
     errdefer r.deinit();
-    const pid = std.os.linux.getpid();
-    try r.attributes.putInt(semconv.process_pid, @intCast(pid));
+    if (processId()) |pid| try r.attributes.putInt(semconv.process_pid, pid);
     try r.attributes.putString(semconv.process_runtime_name, "zig");
-    try r.attributes.putString(semconv.process_runtime_version, @import("builtin").zig_version_string);
+    try r.attributes.putString(semconv.process_runtime_version, builtin.zig_version_string);
     return r;
+}
+
+/// Null where neither the OS nor libc offers a process id.
+fn processId() ?i64 {
+    return switch (builtin.os.tag) {
+        .linux => std.os.linux.getpid(),
+        .windows => std.os.windows.GetCurrentProcessId(),
+        else => if (builtin.link_libc) std.c.getpid() else null,
+    };
 }
 
 pub fn osDetector() Detector {
@@ -117,7 +138,7 @@ pub fn osDetector() Detector {
 fn osDetect(_: ?*anyopaque, allocator: std.mem.Allocator) anyerror!Resource {
     var r = Resource.init(allocator);
     errdefer r.deinit();
-    const tag = @tagName(@import("builtin").os.tag);
+    const tag = @tagName(builtin.os.tag);
     try r.attributes.putString(semconv.os_type, tag);
     return r;
 }
@@ -129,11 +150,14 @@ pub fn hostDetector() Detector {
 fn hostDetect(_: ?*anyopaque, allocator: std.mem.Allocator) anyerror!Resource {
     var r = Resource.init(allocator);
     errdefer r.deinit();
-    var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
-    if (std.posix.gethostname(&hostname_buf)) |hostname| {
-        try r.attributes.putString(semconv.host_name, hostname);
-    } else |_| {}
-    const arch = @tagName(@import("builtin").cpu.arch);
+    // std has no hostname lookup for Windows or WASI; host.name is omitted.
+    if (comptime @TypeOf(std.posix.HOST_NAME_MAX) != void) {
+        var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+        if (std.posix.gethostname(&hostname_buf)) |hostname| {
+            try r.attributes.putString(semconv.host_name, hostname);
+        } else |_| {}
+    }
+    const arch = @tagName(builtin.cpu.arch);
     try r.attributes.putString(semconv.host_arch, arch);
     return r;
 }

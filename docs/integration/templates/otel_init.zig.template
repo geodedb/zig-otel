@@ -9,6 +9,8 @@
 //!
 //! API contract used here matches otel HEAD:
 //!   - otel.sdk.config.resolve(allocator, ?Config) !Config
+//!     (or resolveWithEnvMap(allocator, ?Config, *const EnvMap) !Config where
+//!     `resolve` returns error.EnvironmentUnavailable)
 //!   - otel.sdk.trace.TracerProvider.initFromConfig(alloc, *const Config) !TP
 //!   - otel.sdk.metrics.MeterProvider.initFromConfig(alloc, *const Config) !MP
 //!   - otel.sdk.logs.LoggerProvider.initFromConfig(alloc, *const Config) !LP

@@ -74,8 +74,8 @@ optional sections are listed under "Limitations" with a short rationale.
 
 | Requirement                                            | File                              | Test |
 |--------------------------------------------------------|-----------------------------------|------|
-| `OTEL_*` environment variables                          | `src/sdk/config.zig: applyEnv`    | `test/config.zig` |
-| `OTEL_CONFIG_FILE` YAML loader (subset)                 | `src/sdk/config.zig: applyYaml`   | unit test in same file |
+| `OTEL_*` environment variables                          | `src/sdk/config.zig: applyEnvFromMap` | `test/config.zig` |
+| `OTEL_CONFIG_FILE` YAML loader (subset)                 | `src/sdk/config.zig: applyYamlString` | unit test in same file |
 | Precedence: code &gt; YAML &gt; env &gt; defaults       | `src/sdk/config.zig: resolve`     | covered by env + code-overrides test |
 | Validation fails closed                                 | `src/sdk/config.zig: validate`    | `test/config.zig: validate rejects empty endpoint` |
 

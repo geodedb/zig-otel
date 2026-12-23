@@ -1,0 +1,4 @@
+# Read through OTEL_CONFIG_FILE by test/config_environment.zig.
+file_format: 1.0.0
+tracer_provider:
+  endpoint: http://yaml-collector.example.com:4318

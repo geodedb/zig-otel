@@ -10,6 +10,7 @@ const trace_api = @import("../api/trace.zig");
 const logs_api = @import("../api/logs.zig");
 const attrs_mod = @import("../internal/attributes.zig");
 const json_codec = @import("../internal/json_codec.zig");
+const sync = @import("../internal/sync.zig");
 
 pub const StdoutJson = struct {
     allocator: std.mem.Allocator,
@@ -41,6 +42,13 @@ fn writeAndFlush(self: *StdoutJson, payload: []const u8) !void {
     if (self.out_writer) |w| {
         try w.writeAll(payload);
         try w.writeByte('\n');
+        return;
+    }
+    if (comptime @import("builtin").os.tag == .windows) {
+        // Windows has no write(2) without libc; std.Io calls the OS.
+        const out: std.Io.File = .stdout();
+        try out.writeStreamingAll(sync.io(), payload);
+        try out.writeStreamingAll(sync.io(), "\n");
         return;
     }
     // Fallback: write directly to the stdout file descriptor without an

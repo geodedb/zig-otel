@@ -85,7 +85,9 @@ pub const TraceIdRatio = struct {
     pub fn init(ratio: f64) TraceIdRatio {
         const clamped = std.math.clamp(ratio, 0.0, 1.0);
         const max: f64 = @floatFromInt(std.math.maxInt(u64));
-        const t = @as(u64, @intFromFloat(@floor(clamped * max)));
+        // maxInt(u64) rounds up to 2^64 as f64, so a ratio of 1.0 does not
+        // fit in u64; lossyCast saturates.
+        const t = std.math.lossyCast(u64, @floor(clamped * max));
         return .{ .threshold = t };
     }
 

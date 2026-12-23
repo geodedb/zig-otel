@@ -324,6 +324,32 @@ pub fn build(b: *std.Build) void {
         check_step.dependOn(&t.step);
     }
 
+    // ENG-8119: entry points that read the live process environment. Where
+    // the environment comes from depends on libc, so cover both variants.
+    for ([_]?bool{ null, true }) |link_libc| {
+        const m = b.createModule(.{
+            .root_source_file = b.path("test/config_environment.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = link_libc,
+            .imports = &.{
+                .{ .name = "otel", .module = otel_module },
+            },
+        });
+        const t = b.addTest(.{ .root_module = m });
+        if (tsan) t.root_module.sanitize_thread = true;
+        const run = b.addRunArtifact(t);
+        run.setEnvironmentVariable("OTEL_SERVICE_NAME", "eng-8119-service");
+        run.setEnvironmentVariable("OTEL_RESOURCE_ATTRIBUTES", "service.name=ignored,deployment.environment=test");
+        run.setEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT", "http://env-collector.example.com:4318");
+        run.setEnvironmentVariable("OTEL_CONFIG_FILE", b.pathFromRoot("test/fixtures/otel_config.yaml"));
+        for ([_][]const u8{ "OTEL_TRACES_EXPORTER", "OTEL_METRICS_EXPORTER", "OTEL_LOGS_EXPORTER" }) |name| {
+            run.setEnvironmentVariable(name, "memory");
+        }
+        unit_step.dependOn(&run.step);
+        check_step.dependOn(&t.step);
+    }
+
     // gRPC loopback test — the test source compiles regardless of the
     // grpc flag (it skips at runtime via `error.SkipZigTest` when the
     // flag is off). The test reaches the server harness through

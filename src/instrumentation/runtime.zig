@@ -8,6 +8,7 @@
 const std = @import("std");
 const metrics_api = @import("../api/metrics.zig");
 const semconv = @import("../generated/semconv.zig");
+const sync = @import("../internal/sync.zig");
 
 /// Reads `/proc/self/statm` on Linux. On other platforms returns null
 /// fields and the helper degrades gracefully (no points emitted).
@@ -20,11 +21,7 @@ pub const Snapshot = struct {
         var s: Snapshot = .{};
         if (@import("builtin").os.tag != .linux) return s;
         var buf: [256]u8 = undefined;
-        const f = std.fs.openFileAbsolute("/proc/self/statm", .{}) catch return s;
-        defer f.close();
-        const n = f.readAll(&buf) catch return s;
-        if (n == 0) return s;
-        const data = buf[0..n];
+        const data = std.Io.Dir.cwd().readFile(sync.io(), "/proc/self/statm", &buf) catch return s;
         // statm format: size resident shared text lib data dt
         var iter = std.mem.tokenizeScalar(u8, data, ' ');
         _ = iter.next();
@@ -33,11 +30,8 @@ pub const Snapshot = struct {
         s.rss_bytes = pages * std.heap.pageSize();
 
         // Threads are exposed in /proc/self/status as "Threads:".
-        const status_f = std.fs.openFileAbsolute("/proc/self/status", .{}) catch return s;
-        defer status_f.close();
         var status_buf: [4096]u8 = undefined;
-        const sn = status_f.readAll(&status_buf) catch return s;
-        const sd = status_buf[0..sn];
+        const sd = std.Io.Dir.cwd().readFile(sync.io(), "/proc/self/status", &status_buf) catch return s;
         if (std.mem.indexOf(u8, sd, "Threads:")) |idx| {
             const rest = sd[idx + "Threads:".len ..];
             const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
@@ -78,6 +72,9 @@ pub fn refresh(h: Handles) void {
     if (h.threads) |g| if (s.threads) |v| g.set(@floatFromInt(v), &.{});
 }
 
-test "snapshot does not crash on linux" {
-    _ = Snapshot.capture();
+test "snapshot reports memory and threads on linux" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const s = Snapshot.capture();
+    try std.testing.expect(s.rss_bytes.? > 0);
+    try std.testing.expect(s.threads.? >= 1);
 }

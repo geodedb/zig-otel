@@ -13,6 +13,11 @@ const devnw_yaml = if (build_options.use_devnw_config) @import("yaml") else stru
 const propagator_mod = @import("../propagation/propagator.zig");
 const b3_propagator = @import("../propagation/b3.zig");
 const jaeger_propagator = @import("../propagation/jaeger.zig");
+const environ_mod = @import("../internal/environ.zig");
+const sync = @import("../internal/sync.zig");
+
+/// Largest `OTEL_CONFIG_FILE` accepted.
+const max_config_file_bytes: usize = 1 << 20;
 
 pub const ExporterKind = enum {
     in_memory,
@@ -498,18 +503,33 @@ pub const EnvMap = std.process.Environ.Map;
 
 /// Build a Config by layering: defaults → env → YAML file → caller overrides.
 ///
+/// Reads the live process environment. That needs libc, Windows, or an
+/// executable started by Zig's own startup code; anywhere else (for example
+/// a Linux library built without libc and loaded by a foreign program) it
+/// returns `error.EnvironmentUnavailable`, and the caller passes the
+/// environment to `resolveWithEnvMap` instead.
+///
 /// Ownership: every string field that env or YAML populates becomes
 /// allocator-owned. Callers MUST call `cfg.deinit(allocator)` to free.
 pub fn resolve(allocator: std.mem.Allocator, user_overrides: ?Config) !Config {
+    var env_map = try environ_mod.capture(allocator);
+    defer env_map.deinit();
+    return resolveWithEnvMap(allocator, user_overrides, &env_map);
+}
+
+/// `resolve` with an environment supplied by the caller, typically
+/// `init.environ_map` from `pub fn main(init: std.process.Init)`. The process
+/// environment is not consulted. `env_map` is only borrowed for the call.
+///
+/// Ownership is the same as for `resolve`.
+pub fn resolveWithEnvMap(allocator: std.mem.Allocator, user_overrides: ?Config, env_map: *const EnvMap) !Config {
     var cfg: Config = .{};
     errdefer cfg.deinit(allocator);
 
-    var env_map = try captureEnvironment(allocator);
-    defer env_map.deinit();
-    try applyEnvFromMap(&cfg, allocator, &env_map);
+    try applyEnvFromMap(&cfg, allocator, env_map);
 
     if (env_map.get("OTEL_CONFIG_FILE")) |path| {
-        const data = try std.fs.cwd().readFileAlloc(allocator, path, 1 << 20);
+        const data = try std.Io.Dir.cwd().readFileAlloc(sync.io(), path, allocator, .limited(max_config_file_bytes));
         defer allocator.free(data);
         if (build_options.use_devnw_config) {
             try applyYamlStringDevnw(&cfg, allocator, data);
@@ -522,13 +542,6 @@ pub fn resolve(allocator: std.mem.Allocator, user_overrides: ?Config) !Config {
 
     try cfg.validate();
     return cfg;
-}
-
-/// Snapshot the current process environment into an owned `EnvMap`.
-/// Wraps `std.process.Environ.createMap` against the global block, so
-/// callers stay agnostic to host OS (POSIX / Windows / WASI).
-fn captureEnvironment(allocator: std.mem.Allocator) !EnvMap {
-    return std.process.Environ.createMap(.{ .block = std.process.Environ.Block.global }, allocator);
 }
 
 /// Populate `cfg` from a process EnvMap. Every string slice stored on

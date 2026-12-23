@@ -174,6 +174,22 @@ logger_provider:
 Code-supplied overrides win over YAML, which wins over env, which wins over
 defaults. Validation failures are fatal (return `error.InvalidConfig`).
 
+`otel.sdk.config.resolve(allocator, overrides)` reads the live process
+environment. It can do so in any program that links libc, on Windows, and in
+executables started by Zig's own startup code. Elsewhere, such as a Linux
+library built without libc and loaded by a foreign program, it returns
+`error.EnvironmentUnavailable`. Pass the environment in instead:
+
+```zig
+pub fn main(init: std.process.Init) !void {
+    var cfg = try otel.sdk.config.resolveWithEnvMap(init.gpa, null, init.environ_map);
+    defer cfg.deinit(init.gpa);
+}
+```
+
+`otel.sdk.resource.envMapDetector(env_map)` is the same alternative for
+`envDetector()`.
+
 ## Build, test, golden
 
 ```bash
@@ -223,8 +239,8 @@ currently skipped pending an upstream HTTP/2 framing fix).
 
 - Zig: exactly 0.16.0 (uses `std.process.Init`, `std.Io.Writer`,
   `std.os.linux.clock_gettime`).
-- Platforms: Linux x86_64 and macOS aarch64. Other targets compile but the
-  process-detector falls back to empty.
+- Platforms: Linux x86_64 and macOS aarch64. Windows x86_64 compiles, but
+  the host detector omits `host.name` there.
 - Tests: hermetic — no network access, no environment dependence outside
   the explicit `OTEL_*` cases under test.
 

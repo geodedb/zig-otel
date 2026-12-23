@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.33] - 2026-12-23
+
+### Added
+
+- `sdk.config.resolveWithEnvMap` and `sdk.resource.envMapDetector` take the
+  environment from the caller, for programs where the SDK cannot read it
+  itself (ENG-8119).
+
+### Fixed
+
+- `sdk.config.resolve`, and with it `observability_init.Otel.init` in
+  consumers, compiles again on Linux and macOS, with and without libc. It
+  used `Environ.Block.global`, which Zig 0.16 has only on Windows and on WASI
+  without libc. Where the environment cannot be read it returns
+  `error.EnvironmentUnavailable` (ENG-8119).
+- These public functions no longer compiled on Zig 0.16 and no test called
+  them: reading `OTEL_CONFIG_FILE`, `sdk.resource.envDetector`,
+  `instrumentation.runtime.refresh` and `Snapshot.capture`,
+  `Context.withBaggage`, and, on Windows, `sdk.resource.hostDetector` and the
+  stdout exporter without libc (ENG-8119).
+- `sdk.resource.envDetector` gives `OTEL_SERVICE_NAME` precedence over
+  `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, as the spec requires.
+- `sdk.resource.processDetector` reports the process ID through libc on macOS
+  and the Windows API on Windows instead of issuing a Linux system call.
+- `sdk.trace.TraceIdRatio.init(1.0)` no longer panics.
+- The `test` blocks inside `src/` below the first namespace level now run as
+  part of `zig build test`, and every public declaration is compiled there.
+- `otel.version` and `telemetry.sdk.version` report the package version; they
+  had stayed at 0.1.30.
+
 ## [0.1.32] - 2026-12-21
 
 ### Changed

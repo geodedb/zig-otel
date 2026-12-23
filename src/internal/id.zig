@@ -6,6 +6,7 @@
 // pulls randomness directly so tests get reproducible IDs.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const trace_id_bytes: usize = 16;
 pub const span_id_bytes: usize = 8;
@@ -135,9 +136,10 @@ pub const Random = struct {
         return .{ .prng = std.Random.DefaultPrng.init(seed) };
     }
 
-    /// GAP-SEC-H-5: seed the PRNG from the OS CSPRNG so two providers
-    /// started in the same process never produce the same trace ID
-    /// stream. Use this in production; `init(seed)` remains for tests
+    /// GAP-SEC-H-5: seed the PRNG from the OS CSPRNG so that providers, in
+    /// one process or in several, do not produce the same trace ID stream.
+    /// See `csprngU64` for what happens when the OS source fails.
+    /// Use this in production; `init(seed)` remains for tests
     /// that need a deterministic sequence.
     pub fn initFromCsprng() Random {
         // fips-exempt: non-security — trace/span ID PRNG seeded from OS CSPRNG for
@@ -150,71 +152,150 @@ pub const Random = struct {
     }
 };
 
-/// Pull 8 bytes from the OS CSPRNG and reinterpret as a u64 seed.
-/// Shared seeding helper for trace IDs (GAP-SEC-H-5) and exporter
-/// backoff jitter (GAP-SEC-L-5).
+/// Seed for trace IDs (GAP-SEC-H-5) and exporter backoff jitter
+/// (GAP-SEC-L-5), read from the OS CSPRNG. Zig 0.16 offers randomness only
+/// through `Io`, which is not available where these are constructed, so this
+/// asks the OS directly.
 ///
-/// Zig 0.16's `std.crypto.random` was removed in favour of an
-/// `Io.random` method. Since trace.zig and the exporters seed at
-/// construction time (with no `Io` plumbed), we go directly to the OS
-/// entropy source. On Linux that's `getrandom(2)`; we fall back to
-/// reading from `/dev/urandom` and finally to mixing nano-time + PID
-/// so the helper never panics on a hermetic target.
+/// Telemetry must not stop the program, so when the OS source fails this logs
+/// a warning once and returns `fallbackSeed`, which differs between processes
+/// and calls but can be guessed. That is acceptable for correlation IDs and
+/// jitter, not for secrets.
+///
+/// Systems without a source in `fillRandom` (such as freestanding and UEFI)
+/// always use the fallback, without a warning. Where they also lack a clock
+/// and process IDs, the seed can repeat between runs: programs for them must
+/// pass their own `IdGenerator`.
 pub fn csprngU64() u64 {
+    return seedFrom(fillRandom);
+}
+
+fn seedFrom(comptime source: fn ([]u8) EntropyError!void) u64 {
     var buf: [8]u8 = undefined;
-    fillCsprngBytes(&buf);
+    source(&buf) catch |err| {
+        if (has_random_source) warnFallbackOnce(err);
+        return fallbackSeed();
+    };
     return std.mem.readInt(u64, &buf, .little);
 }
 
-/// Public alias for `fillCsprngBytes`. Used by callers that need a
-/// variable-length random buffer (e.g. the gRPC loopback test server's
-/// session token, GAP-SEC-M-1).
+/// Fills `buf` from the OS CSPRNG. Callers use the bytes as a secret (the
+/// gRPC loopback test server's session token, GAP-SEC-M-1), so this panics
+/// rather than return guessable bytes when the OS source fails.
 pub fn fillCsprngBytesPub(buf: []u8) void {
-    fillCsprngBytes(buf);
+    fillRandom(buf) catch @panic("otel: the system random source is unavailable");
 }
 
-fn fillCsprngBytes(buf: []u8) void {
-    const builtin = @import("builtin");
+const EntropyError = error{EntropyUnavailable};
+
+const has_random_source = switch (builtin.os.tag) {
+    .linux, .windows, .wasi => true,
+    else => has_arc4random,
+};
+
+const has_arc4random = switch (builtin.os.tag) {
+    .driverkit,
+    .ios,
+    .maccatalyst,
+    .macos,
+    .tvos,
+    .visionos,
+    .watchos,
+    .freebsd,
+    .netbsd,
+    .openbsd,
+    .dragonfly,
+    => true,
+    else => false,
+};
+
+fn fillRandom(buf: []u8) EntropyError!void {
+    if (buf.len == 0) return;
+    if (has_arc4random) return std.c.arc4random_buf(buf.ptr, buf.len);
     switch (builtin.os.tag) {
-        .linux => {
-            const rc = std.os.linux.getrandom(buf.ptr, buf.len, 0);
-            const errno = std.posix.errno(rc);
-            if (errno == .SUCCESS) return;
-        },
-        .macos, .ios, .tvos, .watchos, .freebsd, .openbsd, .netbsd, .dragonfly => {
-            // arc4random_buf is the documented entropy source on BSD
-            // family and Darwin. The libc symbol is exposed via std.c.
-            if (@hasDecl(std.c, "arc4random_buf")) {
-                std.c.arc4random_buf(buf.ptr, buf.len);
-                return;
-            }
-        },
-        .windows => {
-            // BCryptGenRandom would be ideal here; the OS-level helper
-            // is too heavy to inline so we fall through to the time/PID
-            // mix. Trace ID quality on Windows callers is tracked
-            // separately if/when that becomes a deployment target.
-        },
-        else => {},
+        .linux => return fillRandomLinux(buf),
+        .windows => return fillRandomWindows(buf),
+        .wasi => if (std.os.wasi.random_get(buf.ptr, buf.len) != .SUCCESS) return error.EntropyUnavailable,
+        // Without a clock here either, the seed would be the same in every process.
+        .emscripten, .haiku, .illumos, .serenity => @compileError("otel has no random source for " ++ @tagName(builtin.os.tag)),
+        else => return error.EntropyUnavailable,
     }
-    // Fallback path. The fallback is intentionally not a security
-    // claim — it's a "don't crash on weird targets" guard. Mix the
-    // wall-clock nanos and (on POSIX) the PID so collisions across
-    // processes within the same nanosecond are still rare. The
-    // primary entropy source on every target we ship to (Linux,
-    // macOS, BSD) is the OS CSPRNG above; this path runs only when
-    // every primary source returns an error.
-    const wall = @import("clock.zig").unixNanoNow();
-    var mix: u64 = wall;
-    if (@hasDecl(std.posix, "getpid")) {
-        mix ^= @as(u64, @intCast(std.posix.getpid())) *% 0x9E3779B97F4A7C15;
+}
+
+fn fillRandomLinux(buf: []u8) EntropyError!void {
+    const linux = std.os.linux;
+    var filled: usize = 0;
+    while (filled < buf.len) {
+        const rc = linux.getrandom(buf[filled..].ptr, buf.len - filled, 0);
+        // Not `std.posix.errno`: with libc that expects libc's return values
+        // and takes a failed raw system call for success.
+        switch (linux.errno(rc)) {
+            .SUCCESS => filled += rc,
+            .INTR => {},
+            else => return error.EntropyUnavailable,
+        }
     }
-    var i: usize = 0;
-    while (i < buf.len) : (i += 1) {
-        mix = mix *% 0x9E3779B97F4A7C15 +% (i +% 1);
-        const shift: u6 = @intCast((i % 8) * 8);
-        buf[i] = @truncate(mix >> shift);
+}
+
+const bcrypt = struct {
+    const use_system_preferred_rng: std.os.windows.ULONG = 0x00000002;
+
+    extern "bcrypt" fn BCryptGenRandom(
+        algorithm: ?*anyopaque,
+        buffer: [*]u8,
+        buffer_len: std.os.windows.ULONG,
+        flags: std.os.windows.ULONG,
+    ) callconv(.winapi) std.os.windows.NTSTATUS;
+};
+
+// `std.Io.Threaded` opens the CNG device instead, which some Wine versions lack.
+fn fillRandomWindows(buf: []u8) EntropyError!void {
+    var rest = buf;
+    while (rest.len > 0) {
+        const len = std.math.lossyCast(std.os.windows.ULONG, rest.len);
+        const status = bcrypt.BCryptGenRandom(null, rest.ptr, len, bcrypt.use_system_preferred_rng);
+        if (status != .SUCCESS) return error.EntropyUnavailable;
+        rest = rest[len..];
     }
+}
+
+var fallback_warned: std.atomic.Value(bool) = .init(false);
+var fallback_calls: std.atomic.Value(usize) = .init(0);
+
+fn warnFallbackOnce(err: EntropyError) void {
+    if (fallback_warned.swap(true, .monotonic)) return;
+    std.log.scoped(.otel).warn("no system randomness ({t}); trace and span IDs are guessable", .{err});
+}
+
+/// Mixes what tells processes and calls apart: the time, the process ID, a
+/// stack address (random under ASLR) and a call counter.
+fn fallbackSeed() u64 {
+    const call = fallback_calls.fetchAdd(1, .monotonic);
+    const inputs = [_]u64{
+        @import("clock.zig").unixNanoNow(),
+        processId(),
+        @intFromPtr(&call),
+        call,
+    };
+    var seed: u64 = 0;
+    for (inputs) |input| seed = mix64(seed ^ input);
+    return seed;
+}
+
+fn processId() u64 {
+    return switch (builtin.os.tag) {
+        .linux => @intCast(std.os.linux.getpid()),
+        .windows => std.os.windows.GetCurrentProcessId(),
+        else => if (has_arc4random) @intCast(std.c.getpid()) else 0,
+    };
+}
+
+/// The SplitMix64 step: a bijection, so different inputs stay different.
+fn mix64(value: u64) u64 {
+    var z = value +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
 }
 
 fn randomTraceId(ctx: ?*anyopaque) TraceId {
@@ -305,6 +386,22 @@ test "sequence generator yields preset IDs" {
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, t.bytes[0..]);
     const s = g.nextSpanId();
     try std.testing.expectEqualSlices(u8, &.{ 16, 17, 18, 19, 20, 21, 22, 23 }, s.bytes[0..]);
+}
+
+test "a failing random source gives distinct seeds, not a constant" {
+    const failing = struct {
+        fn fill(_: []u8) EntropyError!void {
+            return error.EntropyUnavailable;
+        }
+    };
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = log_level;
+
+    const first = seedFrom(failing.fill);
+    const second = seedFrom(failing.fill);
+    try std.testing.expect(first != second);
+    try std.testing.expect(processId() != 0);
 }
 
 test "fips-exempt annotation present on trace/span-id PRNG site" {

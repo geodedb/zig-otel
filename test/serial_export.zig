@@ -156,6 +156,8 @@ const Gate = struct {
     entered: std.Io.Event = .unset,
     released: std.Io.Event = .unset,
     exports: std.atomic.Value(u32) = .init(0),
+    /// Not atomic, because it is only used within a turn.
+    exports_at_flush: u32 = 0,
 
     fn exportAny(self: *Gate) anyerror!exp.SpanExportResult {
         self.entered.set(io);
@@ -174,7 +176,12 @@ const Gate = struct {
     }
 
     fn spans(self: *Gate) exp.SpanExporter {
-        return .{ .ctx = self, .exportFn = exportSpans, .shutdownFn = noShutdown, .forceFlushFn = noFlush };
+        return .{ .ctx = self, .exportFn = exportSpans, .shutdownFn = noShutdown, .forceFlushFn = flush };
+    }
+
+    fn flush(ctx: ?*anyopaque, _: u64) anyerror!void {
+        const self: *Gate = @ptrCast(@alignCast(ctx.?));
+        self.exports_at_flush = self.exports.load(.acquire);
     }
 
     fn logs(self: *Gate) exp.LogExporter {
@@ -231,7 +238,7 @@ test "shutdown of a simple processor ends a running export and those that wait" 
     s.ssp.failures.warned = true;
     var threads: [3]std.Thread = undefined;
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, endSpans, .{ s.tracer(), 1 });
-    while (s.ssp.serial.users.load(.acquire) < threads.len) pause(1);
+    while (users(&s.ssp.serial) < threads.len) pause(1);
     const limit = time_limit.after(10_000);
     {
         const scope = time_limit.start(50);
@@ -249,6 +256,12 @@ test "shutdown of a simple processor ends a running export and those that wait" 
     endSpans(s.tracer(), 1);
     try std.testing.expectEqual(0, gate.exports.load(.acquire));
     try std.testing.expectEqual(4, s.ssp.failures.count);
+}
+
+fn users(serial: *exp.SerialExport) u32 {
+    serial.turns.open();
+    defer serial.turns.close();
+    return serial.turns.users;
 }
 
 /// Exporters that produce telemetry themselves, for their own pipeline and
@@ -334,4 +347,198 @@ test "an exporter may end spans of its own batch processor" {
     exporter.flush = null;
     try tp.forceFlush(20_000);
     try std.testing.expectEqual(2, exporter.exports.load(.acquire));
+}
+
+/// Does its work, which produces telemetry, on a thread of its own.
+const Delegating = struct {
+    tracer: ?Tracer = null,
+    logger: ?Logger = null,
+    exports: std.atomic.Value(u32) = .init(0),
+
+    fn exportAny(self: *Delegating) anyerror!exp.SpanExportResult {
+        _ = self.exports.fetchAdd(1, .acq_rel);
+        const helper = try std.Thread.spawn(.{}, work, .{self});
+        helper.join();
+        return .success;
+    }
+
+    fn work(self: *Delegating) void {
+        if (self.tracer) |tracer| endSpans(tracer, 1);
+        if (self.logger) |logger| emitLogs(logger, 1);
+    }
+
+    fn exportSpans(ctx: ?*anyopaque, _: []const exp.SpanData) anyerror!exp.SpanExportResult {
+        return @as(*Delegating, @ptrCast(@alignCast(ctx.?))).exportAny();
+    }
+
+    fn exportLogs(ctx: ?*anyopaque, _: []const exp.LogData) anyerror!exp.SpanExportResult {
+        return @as(*Delegating, @ptrCast(@alignCast(ctx.?))).exportAny();
+    }
+
+    fn spans(self: *Delegating) exp.SpanExporter {
+        return .{ .ctx = self, .exportFn = exportSpans, .shutdownFn = noShutdown, .forceFlushFn = noFlush };
+    }
+
+    fn logs(self: *Delegating) exp.LogExporter {
+        return .{ .ctx = self, .exportFn = exportLogs, .shutdownFn = noShutdown, .forceFlushFn = noFlush };
+    }
+};
+
+test "an exporter that waits for telemetry of its helper thread does not hang" {
+    if (build_options.otel_disabled or builtin.single_threaded) return error.SkipZigTest;
+    var span_exporter: Delegating = .{};
+    var s: Spans = undefined;
+    try s.init(span_exporter.spans());
+    defer s.deinit();
+    s.ssp.serial.turns.wait_ms = 20;
+    span_exporter.tracer = s.tracer();
+    endSpans(s.tracer(), 1);
+    try std.testing.expectEqual(1, span_exporter.exports.load(.acquire));
+    // The span of the helper is lost, but not silently.
+    try std.testing.expectEqual(1, s.ssp.failures.count);
+    try std.testing.expectError(error.ExportTimeout, s.tp.forceFlush(20_000));
+
+    var log_exporter: Delegating = .{};
+    var resource: otel.sdk.resource.Resource = .init(allocator);
+    defer resource.deinit();
+    var slp: otel.sdk.logs.SimpleLogProcessor = .init(allocator, log_exporter.logs(), &resource);
+    slp.serial.turns.wait_ms = 20;
+    var lp = try otel.sdk.logs.LoggerProvider.init(allocator, .{ .processors = &.{slp.processor()} });
+    defer lp.deinit();
+    const logger = lp.logger(.{ .name = "eng-8277" });
+    log_exporter.logger = logger;
+    emitLogs(logger, 1);
+    try std.testing.expectEqual(1, log_exporter.exports.load(.acquire));
+    try std.testing.expectEqual(1, slp.failures.count);
+}
+
+test "a batch exporter that waits for spans of its helper thread does not hang" {
+    if (build_options.otel_disabled or builtin.single_threaded) return error.SkipZigTest;
+    var exporter: Delegating = .{};
+    var tp = try otel.sdk.trace.TracerProvider.init(allocator, .{
+        .default_exporter = exporter.spans(),
+        .bsp_options = .{ .max_export_batch_size = 1, .schedule_delay_ms = 0 },
+    });
+    defer tp.deinit();
+    tp.default_processor.batch.export_mutex.wait_ms = 20;
+    exporter.tracer = tp.tracer(.{ .name = "eng-8277" });
+    endSpans(exporter.tracer.?, 1);
+    exporter.tracer = null;
+    // The span of the helper stayed in the queue.
+    try tp.forceFlush(20_000);
+    try std.testing.expectEqual(2, exporter.exports.load(.acquire));
+}
+
+fn flushSpans(tp: *otel.sdk.trace.TracerProvider, result: *anyerror!void) void {
+    result.* = tp.forceFlush(20_000);
+}
+
+test "forceFlush gets its turn before threads that came later" {
+    if (build_options.otel_disabled or builtin.single_threaded) return error.SkipZigTest;
+    var gate: Gate = .{};
+    var s: Spans = undefined;
+    try s.init(gate.spans());
+    defer s.deinit();
+    var threads: [5]std.Thread = undefined;
+    var flushed: anyerror!void = error.NotCalled;
+    for (&threads, 0..) |*t, i| {
+        t.* = if (i == 1)
+            try std.Thread.spawn(.{}, flushSpans, .{ &s.tp, &flushed })
+        else
+            try std.Thread.spawn(.{}, endSpans, .{ s.tracer(), 1 });
+        // The first is exporting, and the others queue up one by one.
+        while (users(&s.ssp.serial) <= i) pause(1);
+        pause(5);
+    }
+    gate.released.set(io);
+    for (threads) |t| t.join();
+    try flushed;
+    try std.testing.expectEqual(4, gate.exports.load(.acquire));
+    try std.testing.expectEqual(1, gate.exports_at_flush);
+}
+
+/// Shuts down its own processor in each export.
+const Closing = struct {
+    ssp: ?*exp.SimpleSpanProcessor = null,
+    tp: ?*otel.sdk.trace.TracerProvider = null,
+    exports: u32 = 0,
+    shutdowns: u32 = 0,
+
+    fn exportSpans(ctx: ?*anyopaque, _: []const exp.SpanData) anyerror!exp.SpanExportResult {
+        const self: *Closing = @ptrCast(@alignCast(ctx.?));
+        self.exports += 1;
+        if (self.ssp) |ssp| ssp.processor().shutdown();
+        if (self.tp) |tp| tp.shutdown();
+        return .success;
+    }
+
+    fn shutdown(ctx: ?*anyopaque) void {
+        @as(*Closing, @ptrCast(@alignCast(ctx.?))).shutdowns += 1;
+    }
+
+    fn spans(self: *Closing) exp.SpanExporter {
+        return .{ .ctx = self, .exportFn = exportSpans, .shutdownFn = shutdown, .forceFlushFn = noFlush };
+    }
+};
+
+test "shutdown called by the exporter is ignored" {
+    if (build_options.otel_disabled) return error.SkipZigTest;
+    var simple: Closing = .{};
+    var s: Spans = undefined;
+    try s.init(simple.spans());
+    defer s.deinit();
+    simple.ssp = &s.ssp;
+    endSpans(s.tracer(), 2);
+    try std.testing.expectEqual(2, simple.exports);
+    try std.testing.expectEqual(0, simple.shutdowns);
+    s.tp.shutdown();
+    try std.testing.expectEqual(1, simple.shutdowns);
+
+    var batch: Closing = .{};
+    var tp = try otel.sdk.trace.TracerProvider.init(allocator, .{
+        .default_exporter = batch.spans(),
+        .bsp_options = .{ .max_export_batch_size = 1, .schedule_delay_ms = 0 },
+    });
+    defer tp.deinit();
+    batch.tp = &tp;
+    endSpans(tp.tracer(.{ .name = "eng-8277" }), 2);
+    try std.testing.expectEqual(2, batch.exports);
+    try std.testing.expectEqual(0, batch.shutdowns);
+    tp.shutdown();
+    try std.testing.expectEqual(1, batch.shutdowns);
+}
+
+test "a forked child exports although a thread of its parent did" {
+    if (build_options.otel_disabled or builtin.single_threaded) return error.SkipZigTest;
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var gate: Gate = .{};
+    var s: Spans = undefined;
+    try s.init(gate.spans());
+    defer s.deinit();
+    const producer = try std.Thread.spawn(.{}, endSpans, .{ s.tracer(), 1 });
+    gate.entered.waitUncancelable(io);
+    const pid = linux.fork();
+    if (pid == 0) {
+        gate.released.set(io);
+        endSpans(s.tracer(), 1);
+        s.tp.shutdown();
+        linux.exit_group(@intFromBool(gate.exports.load(.acquire) != 1));
+    }
+    gate.released.set(io);
+    producer.join();
+    try std.testing.expectEqual(.SUCCESS, linux.errno(pid));
+    try std.testing.expectEqual(0, statusInTime(@intCast(pid)));
+}
+
+/// Of a child process, which is killed if it hangs.
+fn statusInTime(pid: std.os.linux.pid_t) u32 {
+    const linux = std.os.linux;
+    var status: u32 = undefined;
+    const limit = time_limit.after(20_000);
+    while (linux.waitpid(pid, &status, linux.W.NOHANG) == 0) {
+        if (time_limit.hasPassed(limit)) _ = linux.kill(pid, .KILL);
+        pause(5);
+    }
+    return status;
 }

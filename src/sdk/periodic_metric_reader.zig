@@ -33,6 +33,7 @@ const sdk_metrics = @import("metrics.zig");
 const config_mod = @import("config.zig");
 const internal_sync = @import("../internal/sync.zig");
 const serial_export = @import("serial_export.zig");
+const TurnLock = @import("../internal/turn_lock.zig").TurnLock;
 
 const log = std.log.scoped(.otel);
 
@@ -171,7 +172,7 @@ pub const PeriodicMetricReader = struct {
     cond: ReaderCondition = .{},
     /// Held during each collect+export: without the thread, every caller of
     /// `forceFlush` exports itself. Taken before `mu`.
-    export_mutex: ReaderMutex = .{},
+    export_mutex: TurnLock = .{},
     /// The exporter was shut down. Guarded by `export_mutex`.
     closed: bool = false,
     /// Bumped every time the worker finishes an export cycle. `forceFlush`
@@ -378,7 +379,7 @@ pub const PeriodicMetricReader = struct {
     /// `forceFlush`; the built-in exporters export synchronously and do not
     /// enforce it.
     fn collectAndExport(self: *PeriodicMetricReader) !void {
-        if (!serial_export.lockInTime(&self.export_mutex)) return error.ExportTimeout;
+        if (!self.export_mutex.lockInTime()) return error.ExportTimeout;
         defer self.export_mutex.unlock();
         if (self.closed) return error.ReaderShutDown;
         const snap = sdk_metrics.collect(self.provider, self.allocator) catch |err| {

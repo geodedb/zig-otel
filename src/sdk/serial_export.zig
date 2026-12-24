@@ -14,10 +14,15 @@
 // itself without end or wait for itself, and two exporters could wait for
 // each other. `insideExporter` tells the processors about it, whichever
 // signal the exporter is for.
+//
+// It does not know about other threads. An exporter must not wait for a
+// thread that ends a span, logs a record or calls `forceFlush`: that thread
+// waits for the exporter in turn. It gives up after `TurnLock.wait_ms`.
 
 const std = @import("std");
 const time_limit = @import("../internal/time_limit.zig");
 const internal_sync = @import("../internal/sync.zig");
+const TurnLock = @import("../internal/turn_lock.zig").TurnLock;
 const SpanExportResult = @import("export.zig").SpanExportResult;
 
 const log = std.log.scoped(.otel);
@@ -43,15 +48,12 @@ pub const Inside = struct {
     }
 };
 
-/// Lock `mutex`. False when the time limit of the thread passes first.
-pub fn lockInTime(mutex: anytype) bool {
-    if (time_limit.current() == .none) {
-        mutex.lock();
-        return true;
-    }
-    while (!mutex.tryLock()) {
-        if (!time_limit.sleep(std.time.ns_per_ms)) return false;
-    }
+/// Whether the exporter that is called under `turns` is itself calling the
+/// shutdown of its processor. That has to do nothing then, or it would wait
+/// for its own caller.
+pub fn calledByOwnExporter(turns: *TurnLock, comptime items: []const u8) bool {
+    if (!turns.isMine()) return false;
+    log.warn("an exporter of " ++ items ++ " called shutdown during an export: ignored", .{});
     return true;
 }
 
@@ -100,17 +102,16 @@ pub const ExportFailures = struct {
 };
 
 /// The turns of the threads that want to use an exporter, each on its own
-/// thread. For processors and readers without a queue.
+/// thread. For processors without a queue.
 pub const SerialExport = struct {
-    mutex: internal_sync.Mutex = .{},
-    /// Threads that have or wait for a turn, and `closed`.
-    users: std.atomic.Value(u32) = .init(0),
+    /// Its `users` are the threads that have or wait for a turn.
+    turns: TurnLock = .{},
+    /// Allow no more turns. Guarded by `turns.open`.
+    closed: bool = false,
     /// The limit of every turn. `close` brings it forward.
     deadline: time_limit.Deadline = .{},
     /// Spans or log records left out because an exporter produced them.
-    suppressed: std.atomic.Value(u64) = .init(0),
-
-    const closed: u32 = 1 << 31;
+    suppressed: std.atomic.Value(usize) = .init(0),
 
     pub const Turn = struct {
         serial: *SerialExport,
@@ -121,13 +122,16 @@ pub const SerialExport = struct {
         pub fn end(self: Turn) void {
             self.exporter.end();
             self.limit.end();
-            self.serial.mutex.unlock();
-            self.serial.leave();
+            const turns = &self.serial.turns;
+            turns.open();
+            defer turns.close();
+            turns.unlockOpened();
+            turns.users -|= 1;
         }
     };
 
-    /// Wait for the exporter within the time limit of the thread. After
-    /// `close` it fails at once.
+    /// Wait for the exporter within the time limit of the thread, or
+    /// `TurnLock.wait_ms`. After `close` it fails at once.
     pub fn begin(self: *SerialExport) error{ CalledByExporter, ExportTimeout, ShutDown }!Turn {
         if (inside) return error.CalledByExporter;
         if (!self.enter()) return error.ShutDown;
@@ -161,7 +165,7 @@ pub const SerialExport = struct {
     /// After `enter`. When it fails, `leave` has to follow.
     fn waitForTurn(self: *SerialExport) error{ExportTimeout}!Turn {
         const limit = time_limit.follow(&self.deadline);
-        if (!lockInTime(&self.mutex)) {
+        if (!self.turns.lockInTime()) {
             limit.end();
             return error.ExportTimeout;
         }
@@ -185,32 +189,52 @@ pub const SerialExport = struct {
 
     /// Allow no more turns, bring forward the end of the running one, and wait
     /// for those that began. Longer than the limit if an exporter ignores it,
-    /// because that still uses the data. Must not be called by an exporter.
-    /// False if it was closed before.
-    pub fn close(self: *SerialExport) bool {
-        const before = self.users.fetchOr(closed, .acq_rel);
+    /// because that still uses the data. Then warn of the `items` that were
+    /// not exported.
+    ///
+    /// False if it was closed before, or if the exporter calls this itself
+    /// during an export. The latter does nothing, because it would wait for
+    /// its own caller.
+    pub fn close(self: *SerialExport, failures: *ExportFailures, comptime items: []const u8) bool {
+        if (calledByOwnExporter(&self.turns, items)) return false;
+        const first = self.forbidTurns();
         self.deadline.shorten(time_limit.earliest(time_limit.current(), time_limit.after(time_limit.shutdown_timeout_ms)));
-        while (self.users.load(.acquire) != closed) {
+        while (self.closing()) {
             std.Io.sleep(internal_sync.io(), .fromMilliseconds(1), .awake) catch {};
         }
-        return before & closed == 0;
+        if (!first) return false;
+        failures.warn(items);
+        const suppressed = self.suppressed.load(.monotonic);
+        if (suppressed > 0) log.warn(items ++ " not exported because an exporter produced them: {d}", .{suppressed});
+        return true;
     }
 
-    /// Whether a turn is left that began before `close`.
-    pub fn closing(self: *const SerialExport) bool {
-        return self.users.load(.acquire) != closed;
+    /// Whether threads are left that have or wait for a turn.
+    pub fn closing(self: *SerialExport) bool {
+        self.turns.open();
+        defer self.turns.close();
+        return self.turns.users > 0;
+    }
+
+    fn forbidTurns(self: *SerialExport) bool {
+        self.turns.open();
+        defer self.turns.close();
+        defer self.closed = true;
+        return !self.closed;
     }
 
     fn enter(self: *SerialExport) bool {
-        var users = self.users.load(.monotonic);
+        self.turns.open();
+        defer self.turns.close();
         // Not even for a moment after `close`, which waits for all to leave.
-        while (users & closed == 0) {
-            users = self.users.cmpxchgWeak(users, users + 1, .acquire, .monotonic) orelse return true;
-        }
-        return false;
+        if (self.closed) return false;
+        self.turns.users += 1;
+        return true;
     }
 
     fn leave(self: *SerialExport) void {
-        _ = self.users.fetchSub(1, .release);
+        self.turns.open();
+        defer self.turns.close();
+        self.turns.users -|= 1;
     }
 };

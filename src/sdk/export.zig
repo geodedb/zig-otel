@@ -23,6 +23,7 @@ const build_options = @import("build_options");
 const tp = if (build_options.use_devnw_pool) @import("thread_pool") else struct {};
 const internal_sync = @import("../internal/sync.zig");
 const serial_export = @import("serial_export.zig");
+const TurnLock = @import("../internal/turn_lock.zig").TurnLock;
 pub const SerialExport = serial_export.SerialExport;
 pub const ExportFailures = serial_export.ExportFailures;
 
@@ -142,8 +143,7 @@ fn simpleForceFlush(ctx: ?*anyopaque, timeout_ms: u64) anyerror!void {
 
 fn simpleShutdown(ctx: ?*anyopaque) void {
     const self: *SimpleSpanProcessor = @ptrCast(@alignCast(ctx.?));
-    if (!self.serial.close()) return;
-    self.failures.warn("spans");
+    if (!self.serial.close(&self.failures, "spans")) return;
     self.exporter.shutdown();
 }
 
@@ -216,7 +216,7 @@ pub const BatchSpanProcessor = struct {
     /// export call — concurrent exports would also break per-attempt
     /// retry accounting. The mutex is uncontended in single-worker
     /// configurations and only guards the cross-thread fan-out case.
-    export_mutex: QueueMutex = .{},
+    export_mutex: TurnLock = .{},
     /// Tasks submitted to the pool that have not ended. `forceFlush` waits
     /// on `flush_cond` until both this and the queue are empty. Guarded by
     /// `mutex`.
@@ -461,7 +461,7 @@ pub const BatchSpanProcessor = struct {
         // Serialize the exporter call so two threads can't simultaneously
         // use a non-thread-safe `SpanExporter` (the in-memory recorder,
         // OTLP/HTTP, etc.).
-        if (!serial_export.lockInTime(&self.export_mutex)) return;
+        if (!self.export_mutex.lockInTime()) return;
         defer self.export_mutex.unlock();
         _ = self.exportNextLocked();
     }
@@ -680,7 +680,7 @@ fn exportQueue(self: *BatchSpanProcessor, failures_before: u64) error{ExportTime
         if (self.pool != null) return async_pool.drainQueue(self, failures_before);
     }
     // Also waits for an export that is running on another thread.
-    if (!serial_export.lockInTime(&self.export_mutex)) return error.ExportTimeout;
+    if (!self.export_mutex.lockInTime()) return error.ExportTimeout;
     defer self.export_mutex.unlock();
     while (true) {
         {
@@ -697,6 +697,7 @@ fn exportQueue(self: *BatchSpanProcessor, failures_before: u64) error{ExportTime
 
 fn batchShutdown(ctx: ?*anyopaque) void {
     const self: *BatchSpanProcessor = @ptrCast(@alignCast(ctx.?));
+    if (serial_export.calledByOwnExporter(&self.export_mutex, "spans")) return;
     if (!self.beginShutdown()) return;
     self.mutex.lock();
     const dropped_before = self.dropped;

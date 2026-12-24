@@ -130,7 +130,19 @@ and the exporter, so none of them is freed, and shutdown takes longer than the
 limit. Spans that end during shutdown are dropped and do not prolong it.
 `deinit` waits for every thread in the `BatchSpanProcessor`, but cannot see one
 that comes later, so the program must end no spans during or after it. An
-exporter must call neither `shutdown` nor `deinit`: it would wait for itself.
+exporter must not call `deinit`: it would wait for itself. `shutdown` of its
+own processor is ignored with a warning.
+
+Nor may an exporter wait for another thread that ends spans, logs or calls
+`forceFlush`, because that waits for the exporter. The thread gives up at its
+time limit, or after 5 seconds if it has none: a simple processor then counts
+the item as lost, a batch processor keeps it queued. Threads get their turns in
+order of arrival (`src/internal/turn_lock.zig`, `test/serial_export.zig`).
+
+After `fork`, a simple processor works in the child although another thread of
+the parent was exporting. The batch processor and the metric reader do not:
+their threads and locks are not carried over, so create the providers in the
+child.
 
 A simple processor exports in the call that ends the span or logs the record.
 A failure is counted there, returned by the next `forceFlush`, and named in one

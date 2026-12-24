@@ -67,8 +67,7 @@ fn simpleFlush(ctx: ?*anyopaque, timeout_ms: u64) anyerror!void {
 
 fn simpleShutdown(ctx: ?*anyopaque) void {
     const self: *SimpleLogProcessor = @ptrCast(@alignCast(ctx.?));
-    if (!self.serial.close()) return;
-    self.failures.warn("log records");
+    if (!self.serial.close(&self.failures, "log records")) return;
     self.exporter.shutdown();
 }
 
@@ -126,12 +125,15 @@ pub const LoggerProvider = struct {
         return self;
     }
 
+    /// Must not be called by an exporter.
     pub fn deinit(self: *LoggerProvider) void {
         {
             const scope = time_limit.start(time_limit.shutdown_timeout_ms);
             defer scope.end();
             for (self.processors) |p| p.shutdown();
         }
+        // Called by the exporter, which still uses all of this: leak it.
+        if (self.default_processor) |lp| if (lp.serial.turns.isMine()) return;
         self.allocator.free(self.processors);
         if (self.default_processor) |lp| self.allocator.destroy(lp);
         // Free the factory-allocated exporter LAST so processors can

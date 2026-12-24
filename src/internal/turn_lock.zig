@@ -217,7 +217,7 @@ test "threads get the lock in the order in which they came" {
     }
     turns.unlock();
     try std.testing.expect(!turns.isMine());
-    for (threads, visitors) |thread, visitor| if (visitor.name != 'b') thread.join();
+    for (threads, &visitors) |thread, *visitor| if (visitor.name != 'b') thread.join();
     try std.testing.expectEqualStrings("acd", order.items);
     try std.testing.expect(!visitors[1].got_it);
 }

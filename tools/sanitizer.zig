@@ -18,23 +18,49 @@ pub fn problemWith(host: std.Target, target: std.Target) ?[]const u8 {
         .macos => if (host.os.tag != .macos) return "for macOS it needs Apple's SDK, so build on a Mac",
         else => return "it does not support this system",
     }
+    if (target.ptrBitWidth() != 64) return "it needs 64-bit pointers";
+    if (target.abi.isAndroid()) return "it needs the libc of Android, which Zig does not contain";
     if (target.abi.isMusl()) return "programs linked with musl crash at startup, use the gnu ABI";
     return null;
 }
 
-/// The only place that turns ThreadSanitizer on: for each test program that
-/// `step` runs or compiles. Imported modules inherit the setting.
-pub fn enable(step: *std.Build.Step) void {
+/// The only place that turns ThreadSanitizer on: for every program of each
+/// step of the build that runs or compiles a test. Call it after the last step
+/// is complete. Imported modules inherit the setting.
+pub fn enableForTests(b: *std.Build) void {
+    for (b.top_level_steps.values()) |top| {
+        if (hasTest(&top.step)) enable(&top.step);
+    }
+}
+
+fn hasTest(step: *std.Build.Step) bool {
     for (step.dependencies.items) |dependency| {
-        const program = if (dependency.cast(std.Build.Step.Run)) |run|
-            run.producer orelse continue
-        else
-            dependency.cast(std.Build.Step.Compile) orelse continue;
+        if (programOf(dependency)) |program| {
+            if (program.kind.isTest()) return true;
+        } else if (hasTest(dependency)) return true;
+    }
+    return false;
+}
+
+fn enable(step: *std.Build.Step) void {
+    for (step.dependencies.items) |dependency| {
+        const program = programOf(dependency) orelse {
+            enable(dependency);
+            continue;
+        };
         program.root_module.sanitize_thread = true;
         // Zig's own backend, the default for Debug on x86_64, accepts the
         // flag but instruments nothing.
         program.use_llvm = true;
+        // Whoever runs the build may have switched the reports off.
+        if (dependency.cast(std.Build.Step.Run)) |run| run.setEnvironmentVariable("TSAN_OPTIONS", "");
     }
+}
+
+/// The program that `step` runs or compiles.
+fn programOf(step: *std.Build.Step) ?*std.Build.Step.Compile {
+    if (step.cast(std.Build.Step.Run)) |run| return run.producer;
+    return step.cast(std.Build.Step.Compile);
 }
 
 /// ENG-8173: a program with a deliberate race, which fails the test run when
@@ -57,8 +83,6 @@ pub fn addGuard(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     });
     const run = b.addRunArtifact(guard);
     run.setName("run tsan-guard (must report its deliberate race)");
-    // Whoever runs the build may have set other options.
-    run.setEnvironmentVariable("TSAN_OPTIONS", "");
     run.expectStdErrMatch("WARNING: ThreadSanitizer: data race");
     run.expectExitCode(66);
     return &run.step;

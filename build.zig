@@ -753,10 +753,8 @@ pub fn build(b: *std.Build) void {
 
     if (tsan) {
         unit_step.dependOn(sanitizer.addGuard(b, target, optimize));
-        // Last, so that it finds every program that the steps run or compile.
-        for ([_]*std.Build.Step{ unit_step, check_step, remote_step, framework_test_step, loopback_test_step }) |step| {
-            sanitizer.enable(step);
-        }
+        // Last, so that it finds every step.
+        sanitizer.enableForTests(b);
     }
 }
 

@@ -236,5 +236,9 @@ exporter against a self-contained, in-tree threaded HTTP discard server
 (`benchmarks/integration/loopback_server.zig`, Linux-only, no
 third-party dependency); see `docs/DEPENDENCIES.md` for the dependency
 declaration. Run `bench-loopback-test` with `-Dtsan=true` for
-thread-sanitizer coverage of the loopback server; the option does not
-affect the bench programs.
+thread-sanitizer coverage of the loopback server. Do not measure with that
+option: it also changes the bench programs, the static library, the CLI and
+the examples, because they use the same module as the tests.
+
+`zig build test -Dtsan=true` skips the tests of the batch processor with the
+thread pool. Add `-Dotel_use_devnw_pool=true` to run them.

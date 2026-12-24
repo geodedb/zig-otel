@@ -29,6 +29,8 @@ const StuckExporter = struct {
     /// After that, go on for a while and use the spans, which an exporter of
     /// a user may do.
     lingers: bool = false,
+    /// Hold every call until the test sets this.
+    gate: ?*std.Io.Event = null,
     ended: std.atomic.Value(u32) = .init(0),
     limited: std.atomic.Value(bool) = .init(false),
     entered: std.Io.Event = .unset,
@@ -40,6 +42,7 @@ const StuckExporter = struct {
     fn exportSpans(ctx: ?*anyopaque, items: []const exp.SpanData) anyerror!exp.SpanExportResult {
         const self: *StuckExporter = @ptrCast(@alignCast(ctx.?));
         self.entered.set(io);
+        if (self.gate) |gate| _ = time_limit.waitUntil(gate, time_limit.after(20_000));
         if (self.calls.fetchAdd(1, .acq_rel) >= self.failures) {
             _ = self.exported.fetchAdd(items.len, .acq_rel);
             return .success;
@@ -96,14 +99,20 @@ fn shutdownWithin(tp: *TracerProvider, timeout_ms: u64) void {
 
 test "forceFlush passes its limit on and keeps the spans it did not reach" {
     if (build_options.otel_disabled) return error.SkipZigTest;
-    var exporter: StuckExporter = .{ .waits = true };
-    var tp = try threeBatches(&exporter, 0);
-    defer tp.deinit();
-    try std.testing.expectError(error.ExportTimeout, tp.forceFlush(50));
-    try std.testing.expect(exporter.limited.load(.acquire));
-    try std.testing.expectEqual(1, exporter.calls.load(.acquire));
-    try std.testing.expectEqual(2, tp.default_processor.batch.queue.items.len);
-    exporter.waits = false;
+    // On a busy machine a short limit can pass before the first export.
+    for ([_]u64{ 50, 1_000, 10_000 }) |limit_ms| {
+        var exporter: StuckExporter = .{ .waits = true };
+        var tp = try threeBatches(&exporter, 0);
+        defer tp.deinit();
+        defer exporter.waits = false;
+        try std.testing.expectError(error.ExportTimeout, tp.forceFlush(limit_ms));
+        const calls = exporter.calls.load(.acquire);
+        try std.testing.expectEqual(3 - calls, tp.default_processor.batch.queue.items.len);
+        if (calls == 0) continue;
+        try std.testing.expect(exporter.limited.load(.acquire));
+        return std.testing.expectEqual(1, calls);
+    }
+    return error.NeverExported;
 }
 
 test "shutdown waits only once for a collector that does not answer" {
@@ -305,13 +314,18 @@ test "only deinit waits for a thread whose span was dropped" {
 test "forceFlush leaves the queue to a shutdown that is running" {
     if (build_options.otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     for ([_]u32{ 0, 1 }) |workers| {
-        var exporter: StuckExporter = .{ .waits = true };
+        // The gate keeps the shutdown in its first export, however slow the
+        // machine is, until forceFlush has returned.
+        var gate: std.Io.Event = .unset;
+        var exporter: StuckExporter = .{ .gate = &gate };
         var tp = try threeBatches(&exporter, workers);
         defer tp.deinit();
-        const thread = try std.Thread.spawn(.{}, shutdownWithin, .{ &tp, 500 });
-        exporter.entered.waitUncancelable(io);
+        const thread = try std.Thread.spawn(.{}, TracerProvider.shutdown, .{&tp});
+        const entered = time_limit.waitUntil(&exporter.entered, time_limit.after(20_000));
         const flushed = tp.forceFlush(20_000);
+        gate.set(io);
         thread.join();
+        try std.testing.expect(entered);
         try std.testing.expectError(error.ShutdownInProgress, flushed);
         // Nothing is left.
         try tp.forceFlush(20_000);

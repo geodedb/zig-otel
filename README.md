@@ -227,6 +227,7 @@ zig fmt --check build.zig src test tools examples  # zero diff
 zig build test -Doptimize=Debug                    # leak-free
 zig build test -Doptimize=ReleaseSafe              # leak-free
 zig build test -Dtsan=true                         # reports no race but its own
+zig build test -Dtsan=true -Dotel_use_devnw_pool=true  # also the batch processor with the pool
 zig build golden -- trace-context                  # exact stdout match
 zig build golden -- signals                        # exact stdout match
 zig build golden -- invalid-traceparent            # exit 2, stderr message

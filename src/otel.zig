@@ -120,6 +120,9 @@ pub const exporters = struct {
                 pub fn requestCount(_: *const Server) usize {
                     return 0;
                 }
+                pub fn lastRequest(_: *Server, _: std.mem.Allocator) ![]u8 {
+                    return error.SkipZigTest;
+                }
                 pub fn shutdown(_: *Server) void {}
             };
             pub fn startLoopbackGrpc(_: anytype) !*Server {

@@ -24,9 +24,10 @@
 //
 // Ownership: a queue owns its spans until an export takes a batch, and the
 // export gives them back to the provider when it ends, sent or not. Shutdown
-// therefore stops the timer and the workers, waits until the other threads
-// have left the processor, and drops what is left in the queue. After that
-// these threads use neither the spans, the processor nor the exporter.
+// therefore stops the timer and the workers, waits for the other threads that
+// may export, and drops what is left in the queue. After that no thread uses
+// the exporter or these spans. Threads whose span was dropped may still be in
+// the processor; only its `deinit` waits for them.
 //
 // This wait has no limit of its own: it is short because this exporter ends
 // at the deadline. With an exporter that does not, shutdown lasts as long as
@@ -66,25 +67,26 @@ pub const Request = struct {
     url: []const u8,
     headers: []const std.http.Header,
     body: []const u8,
+    /// How much of the response body to keep.
+    response_limit: usize = response_capacity,
 };
 
 pub const Response = struct {
     status: u16,
-    /// Start of the response body, at most `response_capacity` bytes. Less if
+    /// Start of the response body, at most `response_limit` bytes. Less if
     /// the connection broke, which does not change what the status says.
-    body_buf: [response_capacity]u8 = undefined,
-    body_len: usize = 0,
+    body: []const u8 = &.{},
     body_failed: bool = false,
 
-    fn readBody(self: *Response, reader: *std.Io.Reader) void {
-        var writer: std.Io.Writer = .fixed(&self.body_buf);
+    fn readBody(self: *Response, buf: []u8, reader: *std.Io.Reader) void {
+        var writer: std.Io.Writer = .fixed(buf);
         while (writer.end < writer.buffer.len) {
             _ = reader.stream(&writer, .limited(writer.buffer.len - writer.end)) catch |err| {
                 self.body_failed = err != error.EndOfStream;
                 break;
             };
         }
-        self.body_len = writer.end;
+        self.body = writer.buffered();
     }
 };
 
@@ -126,12 +128,13 @@ const Mechanism = enum {
 };
 
 /// POST `request` and return the response, or `error.Timeout` once the limit
-/// of the calling thread has passed. Not for single-threaded builds.
-pub fn post(overdue: *Overdue, request: Request) !Response {
-    return postWith(.native, overdue, request);
+/// of the calling thread has passed. The response body belongs to the caller.
+/// Not for single-threaded builds.
+pub fn post(allocator: std.mem.Allocator, overdue: *Overdue, request: Request) !Response {
+    return postWith(.native, allocator, overdue, request);
 }
 
-fn postWith(comptime mechanism: Mechanism, overdue: *Overdue, request: Request) !Response {
+fn postWith(comptime mechanism: Mechanism, allocator: std.mem.Allocator, overdue: *Overdue, request: Request) !Response {
     if (time_limit.hasPassed(time_limit.current()) or overdue.atLimit()) return error.Timeout;
 
     const job = try Job.create(overdue, request);
@@ -142,10 +145,14 @@ fn postWith(comptime mechanism: Mechanism, overdue: *Overdue, request: Request) 
     };
     thread.detach();
 
-    return if (time_limit.waitUntil(&job.finished, .none)) job.outcome else job.abandon();
+    var response = try if (time_limit.waitUntil(&job.finished, .none)) job.outcome else job.abandon();
+    // The original goes with the job. The status counts without it, too.
+    response.body = allocator.dupe(u8, response.body) catch &.{};
+    return response;
 }
 
-/// `post` on the calling thread and without a time limit.
+/// `post` on the calling thread and without a time limit. `allocator` is an
+/// arena: the response body is only a part of what was allocated.
 ///
 /// Not `std.http.Client.fetch`: that panics when the response body cannot be
 /// read, and reads a body of any size.
@@ -166,9 +173,12 @@ pub fn fetch(allocator: std.mem.Allocator, io: std.Io, request: Request) anyerro
         // The time is up, and reading could not be canceled again.
         if (cause == error.Canceled) return cause;
         // A server may answer and close before it has read everything.
-        return receive(&req) catch cause;
+        return receive(allocator, &req, request.response_limit) catch cause;
     };
-    return receive(&req);
+    return receive(allocator, &req, request.response_limit) catch |err| switch (err) {
+        error.ReadFailed => connection.stream_reader.err orelse err,
+        else => err,
+    };
 }
 
 fn send(req: *std.http.Client.Request, payload: []const u8) !void {
@@ -181,7 +191,7 @@ fn send(req: *std.http.Client.Request, payload: []const u8) !void {
 
 /// Not `Request.receiveHead`: that returns interim responses, and fails when
 /// it does not know the content encoding.
-fn receive(req: *std.http.Client.Request) anyerror!Response {
+fn receive(allocator: std.mem.Allocator, req: *std.http.Client.Request, limit: usize) anyerror!Response {
     while (true) {
         const bytes = try req.reader.receiveHead();
         const head = std.http.Client.Response.Head.parse(bytes) catch |err| switch (err) {
@@ -194,7 +204,8 @@ fn receive(req: *std.http.Client.Request) anyerror!Response {
         // These two never have a body, whatever the header says.
         if (head.status == .no_content or head.status == .not_modified) return response;
         var transfer_buf: [64]u8 = undefined;
-        response.readBody(req.reader.bodyReader(&transfer_buf, head.transfer_encoding, head.content_length));
+        const buf = allocator.alloc(u8, limit) catch return response;
+        response.readBody(buf, req.reader.bodyReader(&transfer_buf, head.transfer_encoding, head.content_length));
         return response;
     }
 }
@@ -228,6 +239,7 @@ const Job = struct {
             .url = try a.dupe(u8, request.url),
             .headers = headers,
             .body = try a.dupe(u8, request.body),
+            .response_limit = request.response_limit,
         };
         const job = try a.create(Job);
         _ = overdue.references.fetchAdd(1, .monotonic);
@@ -332,7 +344,7 @@ fn postTo(comptime mechanism: Mechanism, overdue: *Overdue, server: *ScriptedSer
 fn postWithin(comptime mechanism: Mechanism, overdue: *Overdue, request: Request, timeout_ms: u64) !Response {
     const scope = time_limit.start(timeout_ms);
     defer scope.end();
-    return postWith(mechanism, overdue, request);
+    return postWith(mechanism, std.testing.allocator, overdue, request);
 }
 
 test "the test server ends without a client" {
@@ -373,8 +385,9 @@ test "the status counts when the response body is cut off or invalid" {
         try server.start();
         defer server.deinit();
         const response = try postTo(.native, overdue, &server, 60_000);
+        defer std.testing.allocator.free(response.body);
         try std.testing.expectEqual(503, response.status);
-        try std.testing.expectEqualStrings(case.received, response.body_buf[0..response.body_len]);
+        try std.testing.expectEqualStrings(case.received, response.body);
     }
 }
 
@@ -396,9 +409,10 @@ test "the final status counts, with or without a body" {
         try server.start();
         defer server.deinit();
         const response = try postTo(.native, overdue, &server, 20_000);
+        defer std.testing.allocator.free(response.body);
         try std.testing.expectEqual(case.status, response.status);
         try std.testing.expect(!response.body_failed);
-        try std.testing.expectEqualStrings(case.body, response.body_buf[0..response.body_len]);
+        try std.testing.expectEqualStrings(case.body, response.body);
     }
 }
 
@@ -422,30 +436,50 @@ test "an answer that comes before the request is complete counts" {
     }
 }
 
-test "a connection that breaks while the request is sent has a cause to retry for" {
+test "a connection that ends without an answer is worth a retry" {
     if (builtin.single_threaded or builtin.os.tag != .linux) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const large = try allocator.alloc(u8, 32 << 20);
     defer allocator.free(large);
     @memset(large, 'x');
-    const overdue = try Overdue.create();
-    defer overdue.release();
-    var server = try ScriptedServer.init("", .answer_early);
-    try server.start();
-    defer server.deinit();
-    try std.testing.expectError(error.ConnectionResetByPeer, postWithin(.native, overdue, .{ .url = try server.url(), .headers = &.{}, .body = large }, 20_000));
+    const cases = [_]struct { body: []const u8 = testing_server.request_body, answer: []const u8 = "", then: ScriptedServer.Then }{
+        // Before, and after the request is complete.
+        .{ .body = large, .then = .answer_early },
+        .{ .then = .reset },
+        .{ .then = .close },
+        // Within the header of the answer.
+        .{ .answer = "HTTP/1.1 200 OK\r\ncontent-", .then = .close },
+    };
+    inline for (testing_mechanisms) |mechanism| {
+        const overdue = try Overdue.create();
+        defer overdue.release();
+        for (cases) |case| {
+            var server = try ScriptedServer.init(case.answer, case.then);
+            try server.start();
+            defer server.deinit();
+            const request: Request = .{ .url = try server.url(), .headers = &.{}, .body = case.body };
+            if (postWithin(mechanism, overdue, request, 20_000)) |_| return error.TestUnexpectedResult else |err| {
+                errdefer std.debug.print("{t}\n", .{err});
+                try std.testing.expect(@import("transport.zig").isRetryableTransportError(err));
+            }
+        }
+    }
 }
 
 test "only the start of an endless response is read" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const overdue = try Overdue.create();
     defer overdue.release();
-    var server = try ScriptedServer.init("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n", .flood);
-    try server.start();
-    defer server.deinit();
-    const response = try postTo(.native, overdue, &server, 60_000);
-    try std.testing.expectEqual(200, response.status);
-    try std.testing.expectEqual(response_capacity, response.body_len);
+    for ([_]usize{ response_capacity, 5000 }) |limit| {
+        var server = try ScriptedServer.init("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n", .flood);
+        try server.start();
+        defer server.deinit();
+        const request: Request = .{ .url = try server.url(), .headers = &.{}, .body = testing_server.request_body, .response_limit = limit };
+        const response = try postWithin(.native, overdue, request, 60_000);
+        defer std.testing.allocator.free(response.body);
+        try std.testing.expectEqual(200, response.status);
+        try std.testing.expectEqual(limit, response.body.len);
+    }
 }
 
 test "a silent server cannot hold the caller or the thread, before or during TLS or while writing" {
@@ -493,7 +527,7 @@ test "a request ends soon after its caller gave up" {
     const thread = try std.Thread.spawn(.{}, Shutdown.run, .{&deadline});
     defer thread.join();
     const request: Request = .{ .url = try server.url("http"), .headers = &.{}, .body = "" };
-    try std.testing.expectError(error.Timeout, post(overdue, request));
+    try std.testing.expectError(error.Timeout, post(std.testing.allocator, overdue, request));
     try expectAllEnded(overdue);
 }
 
@@ -540,7 +574,7 @@ test "signals do not end the wait before the deadline" {
         const scope = time_limit.start(300);
         defer scope.end();
         if (posted) {
-            try std.testing.expectError(error.Timeout, post(overdue, request));
+            try std.testing.expectError(error.Timeout, post(std.testing.allocator, overdue, request));
         } else {
             const job = try Job.create(overdue, request);
             defer job.release();

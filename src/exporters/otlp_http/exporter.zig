@@ -24,6 +24,7 @@ const deadline_mod = @import("deadline.zig");
 const time_limit = @import("../../internal/time_limit.zig");
 const compression_mod = @import("compression.zig");
 const partial_success = @import("partial_success.zig");
+const testing_server = @import("testing_server.zig");
 
 const log = std.log.scoped(.otel);
 
@@ -362,4 +363,29 @@ test "an export that ran out of time for its retries says so" {
     exporter.transport = .{ .custom = BusyTransport.send };
     BusyTransport.calls = 0;
     try std.testing.expectError(error.Timeout, exporter.exportSignal(std.testing.allocator, "/v1/traces", "a/b", ""));
+}
+
+test "a long JSON response is read as a whole" {
+    if (!@import("build_options").use_devnw_tls or @import("builtin").single_threaded) return error.SkipZigTest;
+    const padding = "x" ** 3000;
+    const json = "{\"partialSuccess\":{\"errorMessage\":\"" ++ padding ++ "\",\"rejectedSpans\":\"3\"}}";
+    const answer = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n\r\n{s}", .{ json.len, json });
+    var server = try testing_server.ScriptedServer.init(answer, .close);
+    try server.start();
+    defer server.deinit();
+    var exporter = try OtlpHttpExporter.init(std.testing.allocator, .{
+        .endpoint = try server.url(),
+        .allow_loopback = true,
+        .protocol = .http_json,
+        .timeout_ms = 20_000,
+    });
+    defer exporter.deinit();
+    exporter.io = @import("../../internal/sync.zig").io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try exporter.exportSignal(arena.allocator(), "/v1/traces", "application/json", testing_server.request_body);
+    try std.testing.expectEqual(.partial_success, result);
+    try std.testing.expectEqual(3, exporter.rejected_items.load(.monotonic));
+    // Only the start is kept for the caller.
+    try std.testing.expectEqual(transport_mod.last_response_body_capacity, exporter.lastResponseBody().len);
 }

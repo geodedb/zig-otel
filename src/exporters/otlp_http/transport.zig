@@ -25,6 +25,10 @@ const headers = @import("headers.zig");
 /// can inspect partial-success responses without re-issuing the call.
 pub const last_response_body_capacity: usize = deadline_mod.response_capacity;
 
+/// How much of a JSON response is read. Cut off, it could not be parsed, and
+/// rejected items would go unnoticed. Protobuf names their number first.
+const json_response_limit: usize = 64 << 10;
+
 pub const TransportResult = struct {
     status: u16,
     body: []const u8,
@@ -100,10 +104,22 @@ pub fn retryClassifyHttp(status: u16) RetryClass {
 
 /// The set of transport-level errors the export loop treats as
 /// retryable. Anything else is rethrown to the caller.
+///
+/// They include a connection that ended without an answer, although the
+/// server may have received the export. The OTLP specification asks for the
+/// retry: "If the server disconnects without returning a response, the client
+/// SHOULD retry and send the same request" (OTLP/HTTP Response, All Other
+/// Responses). It accepts the duplicates this may cause as "the right tradeoff
+/// for telemetry data" (Request Acknowledgements, Duplicate Data).
 pub fn isRetryableTransportError(err: anyerror) bool {
     return switch (err) {
         error.ConnectionRefused,
         error.ConnectionResetByPeer,
+        // Sending after the server closed (EPIPE).
+        error.SocketUnconnected,
+        // Closed before the answer, and within its header.
+        error.HttpConnectionClosing,
+        error.HttpRequestTruncated,
         error.UnsupportedTransport,
         error.NetworkUnreachable,
         => true,
@@ -126,6 +142,7 @@ pub fn isRetryableTransportError(err: anyerror) bool {
 /// and on an `Io` of the SDK; `io_opt` then only says that sending is wanted.
 /// Single-threaded builds use `io_opt` itself and have no time limit.
 ///
+/// `allocator` is an arena, which owns the body of the result.
 /// `endpoint` and `header_str` come from the exporter's `OtlpConfig`.
 /// `last_body_buf` and `last_body_len` are pointers into the
 /// exporter's response-stash so collectors-side error bodies are
@@ -172,18 +189,25 @@ pub fn httpTransportImpl(
         }
     }
 
-    const request: deadline_mod.Request = .{ .url = full_url, .headers = headers_list.items, .body = body };
+    const is_json = std.mem.eql(u8, content_type, "application/json");
+    const request: deadline_mod.Request = .{
+        .url = full_url,
+        .headers = headers_list.items,
+        .body = body,
+        .response_limit = if (is_json) json_response_limit else deadline_mod.response_capacity,
+    };
     const response = if (builtin.single_threaded)
         try deadline_mod.fetch(allocator, io, request)
     else
-        try deadline_mod.post(overdue, request);
+        try deadline_mod.post(allocator, overdue, request);
 
     // Kept so callers can introspect partial-success info and collector-side
     // error messages without re-issuing the call.
-    last_body_len.* = response.body_len;
-    @memcpy(last_body_buf[0..response.body_len], response.body_buf[0..response.body_len]);
+    const kept = response.body[0..@min(response.body.len, last_body_buf.len)];
+    last_body_len.* = kept.len;
+    @memcpy(last_body_buf[0..kept.len], kept);
     last_status.* = response.status;
-    return .{ .status = response.status, .body = last_body_buf[0..response.body_len] };
+    return .{ .status = response.status, .body = response.body };
 }
 
 test "retryClassifyHttp success bucket covers 200..299 except 207" {
@@ -208,5 +232,7 @@ test "isRetryableTransportError catches the documented network errors" {
     try std.testing.expect(isRetryableTransportError(error.ConnectionResetByPeer));
     try std.testing.expect(isRetryableTransportError(error.UnsupportedTransport));
     try std.testing.expect(isRetryableTransportError(error.NetworkUnreachable));
+    try std.testing.expect(isRetryableTransportError(error.SocketUnconnected));
+    try std.testing.expect(!isRetryableTransportError(error.Timeout));
     try std.testing.expect(!isRetryableTransportError(error.OutOfMemory));
 }

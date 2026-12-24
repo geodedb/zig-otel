@@ -126,9 +126,10 @@ not be exported is dropped with one warning (`test/time_limits.zig`,
 waits for other exporters, also for OTLP/gRPC, which only skips retries that no
 longer fit: as long as a thread is exporting, it uses the spans, the processor
 and the exporter, so none of them is freed, and shutdown takes longer than the
-limit. It waits for every thread that is ending a span in a
-`BatchSpanProcessor`. It cannot see one that comes later, so the program must
-end no spans during or after `deinit`.
+limit. Spans that end during shutdown are dropped and do not prolong it.
+`deinit` waits for every thread in the `BatchSpanProcessor`, but cannot see one
+that comes later, so the program must end no spans during or after it. An
+exporter must call neither `shutdown` nor `deinit`: it would wait for itself.
 
 A simple processor exports in the call that ends the span or logs the record.
 A failure is counted there, returned by the next `forceFlush`, and named in one

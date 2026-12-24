@@ -80,13 +80,19 @@ one more resource attribute, `service.name`.
   metric reader gives a running export 5 seconds, and then as much to its last
   one. An exporter written by users has to observe the limit itself; shutdown
   waits for it without a limit, because it still uses the spans.
+- `BatchSpanProcessor` returns `error.ShutdownInProgress` from a `forceFlush`
+  that comes while its shutdown is still exporting.
 - An OTLP export that gives up its retries because its time is over returns
   `error.Timeout`. `error.RetryExhausted` is left for exports that used up
-  their attempts or were refused.
+  their attempts or were refused. As nothing more is sent after a timeout, a
+  very short `OTEL_EXPORTER_OTLP_TIMEOUT` can cost the whole queue at shutdown:
+  one 503 is enough if the pause before the retry does not fit into it.
 - `BatchSpanProcessor` drops spans that end after its shutdown. `dropped` also
   counts the spans of failed exports.
-- Of an OTLP/HTTP response, the SDK reads only the first 1024 bytes, does not
-  ask for compression and closes the connection. A response with a status but
+- An OTLP/HTTP export is tried again when the connection ends without an
+  answer, as the specification asks. The collector may then get it twice.
+- Of an OTLP/HTTP response, the SDK reads only the first 1024 bytes, or 64 KiB
+  of JSON, does not ask for compression and closes the connection. A response with a status but
   an incomplete body or an unknown content encoding counts by its status.
 - Every field of the `Config` passed to `resolve` that differs from its
   default overrides the environment and YAML. Before, the metric and log

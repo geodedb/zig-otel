@@ -263,8 +263,7 @@ the hermetic stdlib build keeps working.
 Every flag is independently testable; the stdlib path remains the
 default for hermetic CI. Pinned commit SHAs and Zig package hashes live
 in `build.zig.zon`. See `docs/DEPENDENCIES.md` for the per-row
-rationale, including known caveats (e.g. the gRPC loopback test is
-currently skipped pending an upstream HTTP/2 framing fix).
+rationale, including known caveats.
 
 ## Compatibility
 

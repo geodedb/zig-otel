@@ -198,7 +198,7 @@ are deliberate scope for the hermetic initial delivery, unchanged this pass.
 | GAP-NEW-1 | SSRF guard absent from exporter `init` / factory / `initFromConfig` paths | Partial (security regression) | **Closed** — see AS-1, commits `d68ab9c`+`ab6b426`; `docs/SECURITY_GAP_ANALYSIS.md` §8. |
 | GAP-NEW-2 | Prometheus `# HELP` description emitted unescaped | Not Implemented | **Closed** — see AS-2, commit `65a0430`. |
 | GAP-NEW-3 | `build.zig.zon` TLS dep `?ref=v0.1.9` vs `hash=tls-0.1.8` label mismatch | Partial (supply-chain hygiene) | **Tracked (upstream)** — pin is byte-correct; the v0.1.9 tag points at content self-declaring `version = "0.1.8"`. Fix upstream (`devnw/zig/tls` re-tag) + CI lint. |
-| GAP-NEW-4 | gRPC loopback round-trip test permanently `SkipZigTest` — no e2e gRPC CI coverage | Not Implemented (test gap) | **Tracked** — blocked on grpc-zig HTTP/2 SETTINGS/window-update handshake (`test/grpc_loopback.zig:31-32`); distinct from #32 (trailers). |
+| GAP-NEW-4 | gRPC loopback round-trip test permanently `SkipZigTest` — no e2e gRPC CI coverage | Closed (`test/grpc_loopback.zig` with `-Dotel_use_devnw_grpc=true`; ENG-8173) | Traces and logs reach an in-process `grpc-zig` 0.1.17 server; distinct from #32 (trailers). |
 
 **Closure candidate:** `GAP-BENCH-LOOPBACK-UNDOCUMENTED` (#112) — `docs/DEPENDENCIES.md:37` + `docs/SPEC_COMPLIANCE.md:155-159` now both document the loopback server; recommend closing #112.
 

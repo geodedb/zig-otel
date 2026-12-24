@@ -280,6 +280,9 @@ pub const PeriodicMetricReader = struct {
     /// An export that is already running gets up to
     /// `time_limit.shutdown_timeout_ms` to end, and after it a last one gets
     /// as much again. The last one is left out if the running one timed out.
+    /// An exporter that ignores this limit prolongs the wait. Neither this nor
+    /// `deinit` may be called by the exporter or an instrument's callback: the
+    /// reader's thread would wait for itself.
     pub fn shutdown(self: *PeriodicMetricReader) void {
         self.mu.lock();
         if (self.state == .stopped) {

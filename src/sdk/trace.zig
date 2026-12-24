@@ -269,6 +269,8 @@ pub const TracerProvider = struct {
         return self;
     }
 
+    /// `shutdown`, and release the memory. The same applies to its caller, and
+    /// no thread may start or end a span of this provider any more.
     pub fn deinit(self: *TracerProvider) void {
         self.shutdown();
         // Before the pool: spans still queued or being exported go back to it.
@@ -359,6 +361,10 @@ pub const TracerProvider = struct {
     /// Export what is queued, for up to `time_limit.shutdown_timeout_ms`, and
     /// close the exporters. What is left then is dropped, as is everything
     /// after a collector let an export time out.
+    ///
+    /// It takes longer when an exporter ignores the time limit, because that
+    /// still uses the spans. Must not be called by an exporter or a processor
+    /// in `onEnd`: it would wait for its own caller for ever.
     pub fn shutdown(self: *TracerProvider) void {
         const scope = time_limit.start(time_limit.shutdown_timeout_ms);
         defer scope.end();

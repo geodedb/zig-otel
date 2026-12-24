@@ -124,7 +124,17 @@ reader gives its last export another 5 seconds after a running one. What could
 not be exported is dropped with one warning (`test/time_limits.zig`,
 `test/periodic_metric_reader.zig`). These limits hold for OTLP/HTTP. Shutdown
 waits for other exporters, also for OTLP/gRPC, which only skips retries that no
-longer fit.
+longer fit: as long as a thread is exporting, it uses the spans, the processor
+and the exporter, so none of them is freed, and shutdown takes longer than the
+limit. Spans that end during shutdown are dropped and do not prolong it.
+`deinit` waits for every thread in the `BatchSpanProcessor`, but cannot see one
+that comes later, so the program must end no spans during or after it. An
+exporter must call neither `shutdown` nor `deinit`: it would wait for itself.
+
+A simple processor exports in the call that ends the span or logs the record.
+A failure is counted there, returned by the next `forceFlush`, and named in one
+warning at shutdown, not logged one by one (`test/lost_telemetry.zig`). An
+export that gave up its retries for lack of time returns `error.Timeout`.
 
 Not read at all: attribute, span, event, link and log record limits
 (`OTEL_ATTRIBUTE_*`, `OTEL_SPAN_*`, `OTEL_EVENT_*`, `OTEL_LINK_*`,
@@ -144,7 +154,8 @@ variables.
 | ~~`/v1development/profiles`~~ — **NOT IMPLEMENTED** (upstream proto is `/v1development/`, unstable; tracked as Won't Do under issue #25) | n/a | n/a |
 | Timeout 10 s default                                   | `src/sdk/config.zig: OtlpConfig`     | unit |
 | Retry backoff 100 ms initial, x2, max 5 s, max 30 s, full jitter | `src/sdk/export.zig: nextBackoff` | unit + `test/otlp.zig: retries on 503` |
-| Partial success returns `error.PartialSuccess`         | `src/exporters/otlp_http.zig`        | `test/otlp.zig: PartialSuccess on 207` |
+| Status 207 returns `error.PartialSuccess`              | `src/exporters/otlp_http.zig`        | `test/otlp.zig: PartialSuccess on 207` |
+| `partial_success` in an accepted OTLP/HTTP response: rejected items are counted and reported, and not sent again | `src/exporters/otlp_http/partial_success.zig` | unit + `test/lost_telemetry.zig` |
 | HTTPS TLS validation on by default                     | always-on (no skip knob — see GAP-SEC-H-4); `std.http.Client` validates against the system CA bundle | doc |
 | HTTP/HTTPS transport (real client, not just vtable)    | `src/exporters/otlp_http.zig: httpTransportImpl` (uses `std.http.Client` + `std.crypto.tls`) | `test/tls_loopback.zig: round-trips a span` (gated on `-Dotel_use_devnw_tls=true`) |
 | Protobuf wire encoder for spans                        | `src/exporters/otlp_http.zig: encodeSpansProto` | unit |

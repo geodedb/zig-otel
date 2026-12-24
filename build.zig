@@ -283,6 +283,8 @@ pub fn build(b: *std.Build) void {
         "test/config_precedence.zig",
         // ENG-8138: limits of forceFlush and shutdown.
         "test/time_limits.zig",
+        // ENG-8138: lost telemetry is counted and reported.
+        "test/lost_telemetry.zig",
         // GAP-OBSERVABLE-INSTRUMENTS (#30): asynchronous Counter /
         // UpDownCounter / Gauge — callback registration, multi-callback
         // ordering, idempotent unregister, cumulative semantics.

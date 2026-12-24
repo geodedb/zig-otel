@@ -183,14 +183,14 @@ fn expSpans(ctx: ?*anyopaque, items: []const exp.SpanData) anyerror!exp.SpanExpo
                 => {},
                 else => return err,
             }
-            if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+            if (!retry.shouldRetry(&self.prng)) return retry.failure();
             continue;
         };
         switch (status) {
             .ok => return .success,
             .partial_success => return error.PartialSuccess,
             .retryable => {
-                if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+                if (!retry.shouldRetry(&self.prng)) return retry.failure();
                 continue;
             },
             .fatal => return error.RetryExhausted,
@@ -232,14 +232,14 @@ fn expMetrics(ctx: ?*anyopaque, items: []const exp.MetricData) anyerror!exp.Span
                 => {},
                 else => return err,
             }
-            if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+            if (!retry.shouldRetry(&self.prng)) return retry.failure();
             continue;
         };
         switch (status) {
             .ok => return .success,
             .partial_success => return error.PartialSuccess,
             .retryable => {
-                if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+                if (!retry.shouldRetry(&self.prng)) return retry.failure();
                 continue;
             },
             .fatal => return error.RetryExhausted,
@@ -277,14 +277,14 @@ fn expLogs(ctx: ?*anyopaque, items: []const exp.LogData) anyerror!exp.SpanExport
                 => {},
                 else => return err,
             }
-            if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+            if (!retry.shouldRetry(&self.prng)) return retry.failure();
             continue;
         };
         switch (status) {
             .ok => return .success,
             .partial_success => return error.PartialSuccess,
             .retryable => {
-                if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+                if (!retry.shouldRetry(&self.prng)) return retry.failure();
                 continue;
             },
             .fatal => return error.RetryExhausted,

@@ -55,14 +55,10 @@ test "BatchSpanProcessor periodic timer drains under-batch queue" {
     var resource = try otel.sdk.resource.defaultResource(std.testing.allocator);
     defer resource.deinit();
 
-    // Not a `Recorder`: this test looks at the count while the workers export.
-    var exported: std.atomic.Value(usize) = .init(0);
-    const exporter: otel.sdk.exporter.SpanExporter = .{
-        .ctx = &exported,
-        .exportFn = countSpans,
-        .shutdownFn = ignoreShutdown,
-        .forceFlushFn = ignoreFlush,
-    };
+    var rec = otel.exporters.in_memory.Recorder.init(std.testing.allocator);
+    defer rec.deinit();
+
+    const exporter = rec.spanExporter();
     // Batch size 64 with only 5 spans — only the timer can flush
     // these. schedule_delay_ms = 10ms keeps the test under a second
     // even on a busy CI runner.
@@ -92,17 +88,16 @@ test "BatchSpanProcessor periodic timer drains under-batch queue" {
     // its own. The limit only ends a failing test: on a busy machine the
     // timer thread may not run for seconds.
     var spins: u32 = 0;
-    while (exported.load(.acquire) < 5 and spins < 3000) : (spins += 1) {
+    while (recorded(bsp, &rec) < 5 and spins < 3000) : (spins += 1) {
         otel.internal.clock.sleepNs(20 * std.time.ns_per_ms);
     }
-    try std.testing.expectEqual(@as(usize, 5), exported.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 5), recorded(bsp, &rec));
 }
 
-fn countSpans(ctx: ?*anyopaque, spans: []const otel.sdk.exporter.SpanData) anyerror!otel.sdk.exporter.SpanExportResult {
-    const exported: *std.atomic.Value(usize) = @ptrCast(@alignCast(ctx.?));
-    _ = exported.fetchAdd(spans.len, .release);
-    return .success;
+/// The timer's worker may be adding to the recorder, so not without the mutex
+/// that is held during an export.
+fn recorded(bsp: *otel.sdk.exporter.BatchSpanProcessor, rec: *const otel.exporters.in_memory.Recorder) usize {
+    bsp.export_mutex.lock();
+    defer bsp.export_mutex.unlock();
+    return rec.spans.items.len;
 }
-
-fn ignoreShutdown(_: ?*anyopaque) void {}
-fn ignoreFlush(_: ?*anyopaque, _: u64) anyerror!void {}

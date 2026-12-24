@@ -499,7 +499,8 @@ const SlowExporter = struct {
             _ = time_limit.sleep(20 * std.time.ns_per_s);
             return error.Timeout;
         }
-        _ = time_limit.sleep(50 * std.time.ns_per_ms);
+        // More than a loaded machine delays the start of the last export.
+        _ = time_limit.sleep(500 * std.time.ns_per_ms);
         self.left_after_first_ns = time_limit.remainingNs(time_limit.current());
         return .success;
     }

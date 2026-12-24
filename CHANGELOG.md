@@ -94,6 +94,14 @@ one more resource attribute, `service.name`.
 - Of an OTLP/HTTP response, the SDK reads only the first 1024 bytes, or 64 KiB
   of JSON, does not ask for compression and closes the connection. A response with a status but
   an incomplete body or an unknown content encoding counts by its status.
+- The simple processors export one item at a time. Threads that end spans or
+  log wait for each other, within their time limit. `forceFlush` waits for
+  the exports that are running, and shutdown gives them up to 5 seconds
+  (ENG-8277).
+- Spans and log records that an exporter produces itself are not exported by
+  the simple processors, which count them in `serial.suppressed`. In a
+  `BatchSpanProcessor` they wait for the next export. `forceFlush` returns
+  `error.CalledByExporter` when an exporter calls it (ENG-8277).
 - Every field of the `Config` passed to `resolve` that differs from its
   default overrides the environment and YAML. Before, the metric and log
   endpoints, protocol, headers, timeouts, batch settings, propagator and log
@@ -111,6 +119,10 @@ one more resource attribute, `service.name`.
 
 ### Fixed
 
+- `SimpleSpanProcessor` and `SimpleLogProcessor` called their exporter from
+  several threads at once, and so did a `PeriodicMetricReader` without a
+  running thread. An exporter that ended a span or logged called itself
+  without end, or waited for itself in a `BatchSpanProcessor` (ENG-8277).
 - `-Dtsan=true` now checks something in Debug builds on x86_64, where Zig's own
   backend ignored it. It covers every test program, a program with a deliberate
   race fails the run when the sanitizer is blind, and targets on which it

@@ -22,6 +22,9 @@ const build_options = @import("build_options");
 // dead-code-eliminated.
 const tp = if (build_options.use_devnw_pool) @import("thread_pool") else struct {};
 const internal_sync = @import("../internal/sync.zig");
+const serial_export = @import("serial_export.zig");
+pub const SerialExport = serial_export.SerialExport;
+pub const ExportFailures = serial_export.ExportFailures;
 
 const log = std.log.scoped(.otel);
 
@@ -48,6 +51,10 @@ pub const SpanData = struct {
 
 pub const SpanExportResult = enum { success, partial_success, failure };
 
+/// `exportFn` is never called on two threads at once by one processor. Do not
+/// share an exporter between processors unless it has a lock of its own.
+/// Spans and log records that it ends or emits itself are not exported by
+/// simple processors, and wait in the queue of batch processors.
 pub const SpanExporter = struct {
     ctx: ?*anyopaque,
     exportFn: *const fn (?*anyopaque, []const SpanData) anyerror!SpanExportResult,
@@ -86,57 +93,14 @@ pub const SpanProcessor = struct {
     }
 };
 
-/// Spans or log records that a processor without a queue could not export.
-/// Whoever ended the span or logged the record is not told, and there is no
-/// log line for each, because a log bridge would turn it into another record.
-pub const ExportFailures = struct {
-    /// Guards the other fields.
-    mutex: internal_sync.Mutex = .{},
-    count: u64 = 0,
-    latest: anyerror = error.ExportFailed,
-    /// `count` as of the last `forceFlush`.
-    returned: u64 = 0,
-    warned: bool = false,
-
-    /// Take the result of exporting one item.
-    pub fn check(self: *ExportFailures, result: anyerror!SpanExportResult) void {
-        const err: anyerror = if (result) |value| switch (value) {
-            .success, .partial_success => return,
-            .failure => error.ExportFailed,
-        } else |err| err;
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.count += 1;
-        self.latest = err;
-    }
-
-    /// Return the latest error, unless an earlier call did.
-    pub fn flush(self: *ExportFailures) anyerror!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        if (self.count == self.returned) return;
-        self.returned = self.count;
-        return self.latest;
-    }
-
-    /// Log the number of lost items, only once.
-    pub fn warn(self: *ExportFailures, comptime items: []const u8) void {
-        self.mutex.lock();
-        const count = if (self.warned) 0 else self.count;
-        self.warned = self.warned or count > 0;
-        const latest = self.latest;
-        self.mutex.unlock();
-        if (count > 0) log.warn(items ++ " not exported: {d}, the last because of {t}", .{ count, latest });
-    }
-};
-
-/// Synchronous span processor — calls the exporter inline on `onEnd`.
-/// Suitable for tests, the in-memory exporter, and short-lived CLIs.
+/// Synchronous span processor — calls the exporter inline on `onEnd`, one
+/// span at a time: threads that end spans wait for each other. Suitable for tests, the in-memory exporter, and short-lived CLIs.
 pub const SimpleSpanProcessor = struct {
     allocator: std.mem.Allocator,
     exporter: SpanExporter,
     resource_ref: *const Resource,
     failures: ExportFailures = .{},
+    serial: SerialExport = .{},
 
     pub fn init(allocator: std.mem.Allocator, exporter: SpanExporter, resource_ref: *const Resource) SimpleSpanProcessor {
         return .{ .allocator = allocator, .exporter = exporter, .resource_ref = resource_ref };
@@ -150,6 +114,8 @@ pub const SimpleSpanProcessor = struct {
 fn simpleOnEnd(ctx: ?*anyopaque, span: *trace_api.SpanState) void {
     const self: *SimpleSpanProcessor = @ptrCast(@alignCast(ctx.?));
     defer span.recycle();
+    const turn = self.serial.beginExport(&self.failures) orelse return;
+    defer turn.end();
     const data: SpanData = .{
         .name = span.name,
         .span_context = span.sc,
@@ -171,13 +137,12 @@ fn simpleOnEnd(ctx: ?*anyopaque, span: *trace_api.SpanState) void {
 
 fn simpleForceFlush(ctx: ?*anyopaque, timeout_ms: u64) anyerror!void {
     const self: *SimpleSpanProcessor = @ptrCast(@alignCast(ctx.?));
-    const flushed = self.exporter.forceFlush(timeout_ms);
-    try self.failures.flush();
-    return flushed;
+    return self.serial.flush(&self.failures, self.exporter, timeout_ms);
 }
 
 fn simpleShutdown(ctx: ?*anyopaque) void {
     const self: *SimpleSpanProcessor = @ptrCast(@alignCast(ctx.?));
+    if (!self.serial.close()) return;
     self.failures.warn("spans");
     self.exporter.shutdown();
 }
@@ -484,12 +449,15 @@ pub const BatchSpanProcessor = struct {
 
     /// Export one batch on the calling thread.
     fn exportNext(self: *BatchSpanProcessor) void {
+        // The exporter ended a span itself, and cannot be called by itself.
+        // The next span or flush exports it.
+        if (serial_export.insideExporter()) return;
         const scope = time_limit.follow(&self.deadline);
         defer scope.end();
         // Serialize the exporter call so two threads can't simultaneously
         // use a non-thread-safe `SpanExporter` (the in-memory recorder,
         // OTLP/HTTP, etc.).
-        if (!self.lockExporter()) return;
+        if (!serial_export.lockInTime(&self.export_mutex)) return;
         defer self.export_mutex.unlock();
         _ = self.exportNextLocked();
     }
@@ -558,21 +526,10 @@ pub const BatchSpanProcessor = struct {
                 .dropped_attributes_count = span.attributes.dropped,
             };
         }
+        const exporter = serial_export.Inside.begin();
+        defer exporter.end();
         const result = try self.exporter.exportSpans(datas);
         if (result == .failure) return error.ExportFailed;
-    }
-
-    /// Lock `export_mutex`. False when another thread's export lasts longer
-    /// than the time limit of this one.
-    fn lockExporter(self: *BatchSpanProcessor) bool {
-        if (time_limit.current() == .none) {
-            self.export_mutex.lock();
-            return true;
-        }
-        while (!self.export_mutex.tryLock()) {
-            if (!time_limit.sleep(std.time.ns_per_ms)) return false;
-        }
-        return true;
     }
 };
 
@@ -678,6 +635,7 @@ fn enqueue(self: *BatchSpanProcessor, span: *trace_api.SpanState) ?bool {
 /// It returns `error.ShutdownInProgress` as long as there is something left.
 fn batchForceFlush(ctx: ?*anyopaque, timeout_ms: u64) anyerror!void {
     const self: *BatchSpanProcessor = @ptrCast(@alignCast(ctx.?));
+    if (serial_export.insideExporter()) return error.CalledByExporter;
     self.enter();
     defer self.leave();
     {
@@ -720,7 +678,7 @@ fn exportQueue(self: *BatchSpanProcessor, failures_before: u64) error{ExportTime
         if (self.pool != null) return async_pool.drainQueue(self, failures_before);
     }
     // Also waits for an export that is running on another thread.
-    if (!self.lockExporter()) return error.ExportTimeout;
+    if (!serial_export.lockInTime(&self.export_mutex)) return error.ExportTimeout;
     defer self.export_mutex.unlock();
     while (true) {
         {

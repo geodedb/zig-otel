@@ -32,6 +32,7 @@ const exp = @import("export.zig");
 const sdk_metrics = @import("metrics.zig");
 const config_mod = @import("config.zig");
 const internal_sync = @import("../internal/sync.zig");
+const serial_export = @import("serial_export.zig");
 
 const log = std.log.scoped(.otel);
 
@@ -168,6 +169,11 @@ pub const PeriodicMetricReader = struct {
     /// doesn't block shutdown.
     mu: ReaderMutex = .{},
     cond: ReaderCondition = .{},
+    /// Held during each collect+export: without the thread, every caller of
+    /// `forceFlush` exports itself. Taken before `mu`.
+    export_mutex: ReaderMutex = .{},
+    /// The exporter was shut down. Guarded by `export_mutex`.
+    closed: bool = false,
     /// Bumped every time the worker finishes an export cycle. `forceFlush`
     /// captures the current value, signals `flush_pending`, then waits
     /// until the worker's counter advances past it.
@@ -234,6 +240,8 @@ pub const PeriodicMetricReader = struct {
     /// before the worker drains the request. Safe to call before
     /// `start()` — runs the cycle inline on the calling thread.
     pub fn forceFlush(self: *PeriodicMetricReader, timeout_ms: u64) !void {
+        // It would wait for its own caller.
+        if (serial_export.insideExporter()) return error.CalledByExporter;
         self.mu.lock();
         if (self.state != .running or self.thread == null) {
             // Inline path: run the cycle on the caller's thread so
@@ -304,6 +312,10 @@ pub const PeriodicMetricReader = struct {
         self.exportLast(failed_before) catch |err| {
             log.warn("metrics not exported before shutdown: {t}", .{err});
         };
+        // Callers of `forceFlush` may still be exporting.
+        self.export_mutex.lock();
+        defer self.export_mutex.unlock();
+        self.closed = true;
         self.exporter.shutdown();
     }
 
@@ -366,6 +378,9 @@ pub const PeriodicMetricReader = struct {
     /// `forceFlush`; the built-in exporters export synchronously and do not
     /// enforce it.
     fn collectAndExport(self: *PeriodicMetricReader) !void {
+        if (!serial_export.lockInTime(&self.export_mutex)) return error.ExportTimeout;
+        defer self.export_mutex.unlock();
+        if (self.closed) return error.ReaderShutDown;
         const snap = sdk_metrics.collect(self.provider, self.allocator) catch |err| {
             // collect() can OOM; surface the error to forceFlush
             // callers but don't take the timer thread down.
@@ -373,6 +388,8 @@ pub const PeriodicMetricReader = struct {
         };
         defer sdk_metrics.freeSnapshot(self.allocator, snap);
         if (snap.len == 0) return;
+        const inside = serial_export.Inside.begin();
+        defer inside.end();
 
         // QN-NEW-5: capture export failures instead of swallowing them so
         // `forceFlush` can surface the underlying rejection (the collector

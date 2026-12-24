@@ -32,6 +32,7 @@ pub const SimpleLogProcessor = struct {
     exporter: exp.LogExporter,
     resource_ref: *const Resource,
     failures: exp.ExportFailures = .{},
+    serial: exp.SerialExport = .{},
 
     pub fn init(allocator: std.mem.Allocator, exporter: exp.LogExporter, resource_ref: *const Resource) SimpleLogProcessor {
         return .{ .allocator = allocator, .exporter = exporter, .resource_ref = resource_ref };
@@ -53,19 +54,20 @@ fn simpleEmit(ctx: ?*anyopaque, record: logs_api.LogRecord) void {
     // an active span, so already-correlated records keep their IDs.
     var rec = record;
     correlate(ctx_mod.current(), &rec);
+    const turn = self.serial.beginExport(&self.failures) orelse return;
+    defer turn.end();
     var data = [1]exp.LogData{.{ .record = rec, .instrumentation_scope = rec.scope, .resource = self.resource_ref }};
     self.failures.check(self.exporter.exportLogs(&data));
 }
 
 fn simpleFlush(ctx: ?*anyopaque, timeout_ms: u64) anyerror!void {
     const self: *SimpleLogProcessor = @ptrCast(@alignCast(ctx.?));
-    const flushed = self.exporter.forceFlush(timeout_ms);
-    try self.failures.flush();
-    return flushed;
+    return self.serial.flush(&self.failures, self.exporter, timeout_ms);
 }
 
 fn simpleShutdown(ctx: ?*anyopaque) void {
     const self: *SimpleLogProcessor = @ptrCast(@alignCast(ctx.?));
+    if (!self.serial.close()) return;
     self.failures.warn("log records");
     self.exporter.shutdown();
 }

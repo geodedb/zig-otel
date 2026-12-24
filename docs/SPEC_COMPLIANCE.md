@@ -26,6 +26,7 @@ optional sections are listed under "Limitations" with a short rationale.
 | Span.recordException records canonical attributes      | `src/api/trace.zig: recordException` | unit-tested via `test {}` block |
 | Span.addEvent gated behind build flag                  | `src/api/trace.zig: addEvent`     | compile-time check |
 | SimpleSpanProcessor (synchronous on-end export)        | `src/sdk/export.zig: SimpleSpanProcessor` | covered by exporter end-to-end tests |
+| Export is never called concurrently for one processor or reader | `src/sdk/serial_export.zig` | `test/serial_export.zig`; an exporter shared by two of them has to synchronize itself |
 | BatchSpanProcessor (queued export with worker dispatch) | `src/sdk/export.zig: BatchSpanProcessor` | synchronous-drain default exercised by `test/trace.zig` + `test/otlp.zig`; the off-producer worker variant is gated on `BatchSpanProcessorOptions.async_workers > 0` and DevNW `-Dotel_use_devnw_pool=true`, exercised by `test/batch_async.zig` |
 
 ## Propagation

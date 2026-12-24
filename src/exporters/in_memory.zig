@@ -74,9 +74,10 @@ pub const Recorder = struct {
     spans: std.ArrayList(StoredSpan) = .empty,
     metrics: std.ArrayList(StoredMetric) = .empty,
     logs: std.ArrayList(StoredLog) = .empty,
-    /// Single-threaded by contract. Concurrent producers must wrap calls
-    /// in their own lock; the SDK contract for the export pipeline hands
-    /// items off serially so this matches normal use.
+    /// Not thread-safe. Each processor and reader of the SDK exports on one
+    /// thread at a time, so many threads may end spans or log. Use one
+    /// recorder for each of them, or one that has a lock of its own. Read the
+    /// lists after `forceFlush` or shutdown, while nothing is produced.
     _: void = {},
 
     pub fn init(allocator: std.mem.Allocator) Recorder {

@@ -247,6 +247,12 @@ pub const BatchSpanProcessor = struct {
     /// are then dropped instead of waiting for the collector again. Guarded
     /// by `mutex`.
     timed_out: bool = false,
+    /// Spans that were ever taken from the queue to be exported, and those of
+    /// them whose export has ended. Both in the order of the queue, so they
+    /// tell `forceFlush` when the ones it found there are done. Both guarded
+    /// by `mutex`.
+    taken: u64 = 0,
+    done: u64 = 0,
     /// `forceFlush` compares this to learn of failures on other threads, and
     /// returns the latest error. Both guarded by `mutex`.
     failed_exports: u64 = 0,
@@ -448,6 +454,7 @@ pub const BatchSpanProcessor = struct {
         const rem = self.queue.items.len - n;
         std.mem.copyForwards(*trace_api.SpanState, self.queue.items[0..rem], self.queue.items[n..]);
         self.queue.shrinkRetainingCapacity(rem);
+        self.taken += n;
         return out;
     }
 
@@ -471,6 +478,7 @@ pub const BatchSpanProcessor = struct {
     fn exportNextLocked(self: *BatchSpanProcessor) bool {
         const batch = self.takeBatch() orelse return false;
         defer self.release(batch);
+        defer self.exportEnded();
         if (self.givesUp()) {
             self.recordFailure(error.Timeout, batch.len);
         } else if (self.send(batch)) {
@@ -486,6 +494,13 @@ pub const BatchSpanProcessor = struct {
         defer self.mutex.unlock();
         const batch = self.drainLocked() catch return null;
         return if (batch.len == 0) null else batch;
+    }
+
+    /// Only one batch at a time is being exported.
+    fn exportEnded(self: *BatchSpanProcessor) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.done = self.taken;
     }
 
     /// Give the spans of `batch` back to their provider.
@@ -559,15 +574,15 @@ const async_pool = if (build_options.use_devnw_pool) struct {
         self.exportNext();
     }
 
-    /// Submit a task for each batch in the queue, and sleep until all have
-    /// ended or `error.ExportTimeout` is due.
-    fn drainQueue(self: *BatchSpanProcessor, failures_before: u64) error{ExportTimeout}!void {
+    /// Submit a task for each batch up to span number `last`, and sleep until
+    /// that is done or `error.ExportTimeout` is due.
+    fn drainQueue(self: *BatchSpanProcessor, last: u64, failures_before: u64) error{ExportTimeout}!void {
         self.mutex.lock();
         defer self.mutex.unlock();
         while (true) {
             if (timedOutSince(self, failures_before)) return error.ExportTimeout;
-            const queued = self.queue.items.len;
-            if (queued == 0 and self.pending_tasks == 0) return;
+            if (self.done >= last) return;
+            const queued = last -| self.taken;
             const limit = time_limit.current();
             if (time_limit.hasPassed(limit)) return error.ExportTimeout;
 
@@ -631,9 +646,11 @@ fn enqueue(self: *BatchSpanProcessor, span: *trace_api.SpanState) ?bool {
     return null;
 }
 
-/// Export what is queued. When the collector does not answer or the time is
-/// up, the spans that were not tried stay queued. Any other failure drops its
-/// batch, and is returned after the remaining ones were exported.
+/// Export what is queued now, but not what is added later, which may never
+/// end: an exporter can end a span in each export. When the collector does
+/// not answer or the time is up, the spans that were not tried stay queued.
+/// Any other failure drops its batch, and is returned after the remaining ones
+/// were exported.
 ///
 /// Once shutdown has begun, which exports the queue itself, this does nothing.
 /// It returns `error.ShutdownInProgress` until that has ended, and nothing
@@ -661,8 +678,9 @@ fn flush(self: *BatchSpanProcessor, timeout_ms: u64) anyerror!void {
 
     self.mutex.lock();
     const failures_before = self.failed_exports;
+    const last = self.taken + self.queue.items.len;
     self.mutex.unlock();
-    try exportQueue(self, failures_before);
+    try exportQueue(self, last, failures_before);
     const flushed = self.exporter.forceFlush(time_limit.remainingMs(time_limit.current()));
     self.mutex.lock();
     defer self.mutex.unlock();
@@ -675,9 +693,10 @@ fn timedOutSince(self: *BatchSpanProcessor, failures_before: u64) bool {
     return self.failed_exports != failures_before and self.timed_out;
 }
 
-fn exportQueue(self: *BatchSpanProcessor, failures_before: u64) error{ExportTimeout}!void {
+/// Export up to span number `last`, counted like `taken`.
+fn exportQueue(self: *BatchSpanProcessor, last: u64, failures_before: u64) error{ExportTimeout}!void {
     if (build_options.use_devnw_pool) {
-        if (self.pool != null) return async_pool.drainQueue(self, failures_before);
+        if (self.pool != null) return async_pool.drainQueue(self, last, failures_before);
     }
     // Also waits for an export that is running on another thread.
     if (!self.export_mutex.lockInTime()) return error.ExportTimeout;
@@ -687,7 +706,7 @@ fn exportQueue(self: *BatchSpanProcessor, failures_before: u64) error{ExportTime
             self.mutex.lock();
             defer self.mutex.unlock();
             if (timedOutSince(self, failures_before)) return error.ExportTimeout;
-            if (self.queue.items.len == 0) return;
+            if (self.done >= last) return;
         }
         if (time_limit.hasPassed(time_limit.current())) return error.ExportTimeout;
         // Without memory for a batch, the queue does not shrink.

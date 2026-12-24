@@ -110,6 +110,9 @@ one more resource attribute, `service.name`.
   `BatchSpanProcessor` they wait for the next export. `forceFlush` returns
   `error.CalledByExporter` when an exporter calls it, and a shutdown called by
   the exporter of the processor is ignored with a warning (ENG-8277).
+- `forceFlush` of a `BatchSpanProcessor` exports the spans that were queued
+  when it was called, not those added later. An exporter that ended a span in
+  each export kept it going until its limit (ENG-8277).
 - Every field of the `Config` passed to `resolve` that differs from its
   default overrides the environment and YAML. Before, the metric and log
   endpoints, protocol, headers, timeouts, batch settings, propagator and log

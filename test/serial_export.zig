@@ -542,3 +542,25 @@ fn statusInTime(pid: std.os.linux.pid_t) u32 {
     }
     return status;
 }
+
+test "forceFlush of a batch processor ends although each export adds a span" {
+    if (build_options.otel_disabled) return error.SkipZigTest;
+    for ([_]u32{ 0, 1 }) |workers| try flushWithBusyExporter(workers);
+}
+
+fn flushWithBusyExporter(workers: u32) !void {
+    var exporter: Talkative = .{};
+    var tp = try otel.sdk.trace.TracerProvider.init(allocator, .{
+        .default_exporter = exporter.spans(),
+        .bsp_options = .{ .max_export_batch_size = 2, .schedule_delay_ms = 0, .async_workers = workers },
+    });
+    defer tp.deinit();
+    const tracer = tp.tracer(.{ .name = "eng-8277" });
+    endSpans(tracer, 1);
+    exporter.tracer = tracer;
+    // One batch for the span of above; that of the exporter waits.
+    try tp.forceFlush(5_000);
+    try std.testing.expectEqual(1, exporter.exports.load(.acquire));
+    try tp.forceFlush(5_000);
+    try std.testing.expectEqual(2, exporter.exports.load(.acquire));
+}

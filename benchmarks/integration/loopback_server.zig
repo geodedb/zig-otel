@@ -42,6 +42,8 @@
 
 const std = @import("std");
 
+const ErrorInt = std.meta.Int(.unsigned, @bitSizeOf(anyerror));
+
 pub const LoopbackServer = struct {
     allocator: std.mem.Allocator,
     /// Heap-allocated so the address survives the producer thread
@@ -57,17 +59,16 @@ pub const LoopbackServer = struct {
     /// immediately after `accept()` returns (so the sentinel
     /// connection from `wake()` is observed cleanly).
     shutdown_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Incremented at the tail of every successful response. Read by
-    /// tests to confirm multi-shot accept actually fired. Includes the
+    /// Incremented for every connection before its response, so that a
+    /// client that got the response finds itself counted. Read by tests to
+    /// confirm multi-shot accept actually fired. Includes the
     /// sentinel wake-up request, so `requestCount()` reflects the
     /// total connections handled, not just user requests.
     request_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    /// First server-thread error, if any. Surfaced via `lastError()`.
-    /// CONTRACT: only read after `stop()` has joined the server thread —
-    /// the field is mutated unguarded by `runMulti` and reading it
-    /// concurrently is a data race. The post-join read is safe because
-    /// `Thread.join` is a happens-before edge.
-    err: ?anyerror = null,
+    /// `@intFromError` of the first server-thread error, or 0. Atomic,
+    /// because `stop()` frees the server and so it can only be read while
+    /// the thread runs.
+    err: std.atomic.Value(ErrorInt) = .init(0),
     thread: ?std.Thread = null,
 
     pub fn endpoint(self: *LoopbackServer, buf: []u8) ![]const u8 {
@@ -78,10 +79,15 @@ pub const LoopbackServer = struct {
         return self.request_count.load(.acquire);
     }
 
-    /// Only safe to call after `stop()` has joined the server thread.
-    /// See `err` field doc for the cross-thread contract.
+    /// The first error of the server thread so far. Safe to call until
+    /// `stop()`.
     pub fn lastError(self: *const LoopbackServer) ?anyerror {
-        return self.err;
+        const code = self.err.load(.acquire);
+        return if (code == 0) null else @errorFromInt(code);
+    }
+
+    fn recordError(self: *LoopbackServer, err: anyerror) void {
+        _ = self.err.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
     }
 
     /// Tear the server down: signal shutdown, wake the parked accept,
@@ -136,7 +142,7 @@ fn runMulti(self: *LoopbackServer) void {
     while (true) {
         if (self.shutdown_requested.load(.acquire)) return;
         var stream = self.listener.accept(self.io) catch |err| {
-            if (self.err == null) self.err = err;
+            self.recordError(err);
             return;
         };
         defer stream.close(self.io);
@@ -147,12 +153,12 @@ fn runMulti(self: *LoopbackServer) void {
         // response head — `std.http.Client.fetch` does not surface
         // peer-close on the head read as an error in Zig 0.16.
         // Cancellation happens at the top of the loop instead.
+        _ = self.request_count.fetchAdd(1, .acq_rel);
         handleOne(self, &stream) catch |err| {
-            if (self.err == null) self.err = err;
+            self.recordError(err);
             // Continue accepting; one bad request shouldn't kill the
             // server while the bench is still running.
         };
-        _ = self.request_count.fetchAdd(1, .acq_rel);
     }
 }
 

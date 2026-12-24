@@ -212,5 +212,5 @@ exporter against a self-contained, in-tree threaded HTTP discard server
 (`benchmarks/integration/loopback_server.zig`, Linux-only, no
 third-party dependency); see `docs/DEPENDENCIES.md` for the dependency
 declaration. Run `bench-loopback-test` with `-Dtsan=true` for
-thread-sanitizer coverage of the loopback server's cross-thread `err`
-contract; the option does not affect the bench programs.
+thread-sanitizer coverage of the loopback server; the option does not
+affect the bench programs.

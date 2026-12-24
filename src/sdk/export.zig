@@ -240,6 +240,9 @@ pub const BatchSpanProcessor = struct {
     /// Set when shutdown begins: spans that end from now on are dropped.
     /// Guarded by `mutex`.
     stopping: bool = false,
+    /// Set when shutdown has exported or dropped everything. Until then its
+    /// last batch may still fail. Guarded by `mutex`.
+    finished: bool = false,
     /// The last export timed out. After shutdown began, the remaining spans
     /// are then dropped instead of waiting for the collector again. Guarded
     /// by `mutex`.
@@ -385,6 +388,7 @@ pub const BatchSpanProcessor = struct {
             pause();
         }
         self.dropQueued();
+        self.finished = true;
     }
 
     fn pause() void {
@@ -632,7 +636,8 @@ fn enqueue(self: *BatchSpanProcessor, span: *trace_api.SpanState) ?bool {
 /// batch, and is returned after the remaining ones were exported.
 ///
 /// Once shutdown has begun, which exports the queue itself, this does nothing.
-/// It returns `error.ShutdownInProgress` as long as there is something left.
+/// It returns `error.ShutdownInProgress` until that has ended, and nothing
+/// about what was lost: shutdown logs that.
 fn batchForceFlush(ctx: ?*anyopaque, timeout_ms: u64) anyerror!void {
     const self: *BatchSpanProcessor = @ptrCast(@alignCast(ctx.?));
     if (serial_export.insideExporter()) return error.CalledByExporter;
@@ -641,10 +646,7 @@ fn batchForceFlush(ctx: ?*anyopaque, timeout_ms: u64) anyerror!void {
     {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.stopping) {
-            if (self.queue.items.len > 0 or self.exporting > 0) return error.ShutdownInProgress;
-            return;
-        }
+        if (self.stopping) return if (self.finished) {} else error.ShutdownInProgress;
         self.exporting += 1;
     }
     defer self.exportingEnded();

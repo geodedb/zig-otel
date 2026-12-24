@@ -144,8 +144,8 @@ pub const OtlpHttpExporter = struct {
     /// retry policy.
     ///
     /// Caller responsibilities:
-    ///   - `arena_alloc` — the per-call arena allocator. The transport
-    ///     borrows it; on retry it is reused (the body is still valid).
+    ///   - `allocator` — any. What the export allocates, such as the
+    ///     body of the response, is freed before this returns.
     ///   - `path` — `/v1/traces` or `/v1/metrics`.
     ///   - `content_type` — protobuf or JSON, chosen by the caller per
     ///     the configured protocol.
@@ -156,7 +156,7 @@ pub const OtlpHttpExporter = struct {
     /// share the result enum).
     pub fn exportSignal(
         self: *OtlpHttpExporter,
-        arena_alloc: std.mem.Allocator,
+        allocator: std.mem.Allocator,
         path: []const u8,
         content_type: []const u8,
         body: []const u8,
@@ -167,6 +167,9 @@ pub const OtlpHttpExporter = struct {
         const scope = time_limit.start(timeout_ms);
         defer scope.end();
         if (time_limit.hasPassed(time_limit.current())) return error.Timeout;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const arena_alloc = arena.allocator();
         var retry: exp.RetryState = .{};
         while (true) {
             const result = self.dispatchTransport(arena_alloc, path, content_type, body) catch |err| {
@@ -354,6 +357,32 @@ test "items that the collector rejects are counted" {
             try std.testing.expectEqual(.partial_success, try exporter.exportSignal(std.testing.allocator, "/v1/traces", case[1], ""));
         }
         try std.testing.expectEqual(6, exporter.rejected_items.load(.monotonic));
+    }
+}
+
+/// A custom transport that allocates its answers, the first of which is a
+/// refusal.
+const AllocatingTransport = struct {
+    var calls: usize = 0;
+
+    fn send(allocator: std.mem.Allocator, _: []const u8, _: []const u8, _: ?[]const u8, _: []const u8, _: []const u8, _: u64) anyerror!TransportResult {
+        calls += 1;
+        return .{ .status = if (calls == 1) 503 else 200, .body = try allocator.dupe(u8, "answer") };
+    }
+};
+
+test "an export frees the answers with an allocator that is no arena" {
+    for ([_]@FieldType(OtlpConfig, "compression"){ .none, .gzip }) |compression| {
+        var exporter = try OtlpHttpExporter.init(std.testing.allocator, .{
+            .endpoint = "http://collector.test:4318",
+            .compression = compression,
+            .headers = "a=b",
+        });
+        defer exporter.deinit();
+        exporter.transport = .{ .custom = AllocatingTransport.send };
+        AllocatingTransport.calls = 0;
+        _ = try exporter.exportSignal(std.testing.allocator, "/v1/traces", "a/b", "spans");
+        try std.testing.expectEqual(2, AllocatingTransport.calls);
     }
 }
 

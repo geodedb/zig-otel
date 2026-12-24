@@ -120,6 +120,8 @@ pub fn isRetryableTransportError(err: anyerror) bool {
         // Closed before the answer, and within its header.
         error.HttpConnectionClosing,
         error.HttpRequestTruncated,
+        // Closed within a TLS record of the answer.
+        error.TlsConnectionTruncated,
         error.UnsupportedTransport,
         error.NetworkUnreachable,
         => true,
@@ -233,6 +235,8 @@ test "isRetryableTransportError catches the documented network errors" {
     try std.testing.expect(isRetryableTransportError(error.UnsupportedTransport));
     try std.testing.expect(isRetryableTransportError(error.NetworkUnreachable));
     try std.testing.expect(isRetryableTransportError(error.SocketUnconnected));
+    try std.testing.expect(isRetryableTransportError(error.TlsConnectionTruncated));
+    try std.testing.expect(!isRetryableTransportError(error.TlsBadRecordMac));
     try std.testing.expect(!isRetryableTransportError(error.Timeout));
     try std.testing.expect(!isRetryableTransportError(error.OutOfMemory));
 }

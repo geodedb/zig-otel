@@ -318,6 +318,26 @@ test "forceFlush leaves the queue to a shutdown that is running" {
     }
 }
 
+test "forceFlush does not call the last batch of a shutdown exported" {
+    if (build_options.otel_disabled or builtin.single_threaded) return error.SkipZigTest;
+    for ([_]u32{ 0, 1 }) |workers| {
+        var exporter: StuckExporter = .{ .waits = true };
+        var tp = try TracerProvider.init(allocator, .{
+            .default_exporter = exporter.spans(),
+            .bsp_options = bspOptions(workers),
+        });
+        defer tp.deinit();
+        // The queue is empty while they are exported.
+        try endSpans(&tp, 3);
+        const thread = try std.Thread.spawn(.{}, shutdownWithin, .{ &tp, 500 });
+        exporter.entered.waitUncancelable(io);
+        const flushed = tp.forceFlush(20_000);
+        thread.join();
+        try std.testing.expectError(error.ShutdownInProgress, flushed);
+        try tp.forceFlush(20_000);
+    }
+}
+
 fn queued(bsp: *exp.BatchSpanProcessor) usize {
     bsp.mutex.lock();
     defer bsp.mutex.unlock();

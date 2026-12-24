@@ -81,7 +81,8 @@ one more resource attribute, `service.name`.
   one. An exporter written by users has to observe the limit itself; shutdown
   waits for it without a limit, because it still uses the spans.
 - `BatchSpanProcessor` returns `error.ShutdownInProgress` from a `forceFlush`
-  that comes while its shutdown is still exporting.
+  that comes while its shutdown is still exporting, also when that exports
+  its last batch (ENG-8204).
 - An OTLP export that gives up its retries because its time is over returns
   `error.Timeout`. `error.RetryExhausted` is left for exports that used up
   their attempts or were refused. As nothing more is sent after a timeout, a
@@ -91,6 +92,7 @@ one more resource attribute, `service.name`.
   counts the spans of failed exports.
 - An OTLP/HTTP export is tried again when the connection ends without an
   answer, as the specification asks. The collector may then get it twice.
+  This includes a TLS connection that is cut within a record (ENG-8204).
 - Of an OTLP/HTTP response, the SDK reads only the first 1024 bytes, or 64 KiB
   of JSON, does not ask for compression and closes the connection. A response with a status but
   an incomplete body or an unknown content encoding counts by its status.
@@ -123,6 +125,8 @@ one more resource attribute, `service.name`.
   several threads at once, and so did a `PeriodicMetricReader` without a
   running thread. An exporter that ended a span or logged called itself
   without end, or waited for itself in a `BatchSpanProcessor` (ENG-8277).
+- `OtlpHttpExporter.exportSignal` leaked the body of the response unless its
+  allocator was an arena (ENG-8204).
 - `-Dtsan=true` now checks something in Debug builds on x86_64, where Zig's own
   backend ignored it. It covers every test program, a program with a deliberate
   race fails the run when the sanitizer is blind, and targets on which it

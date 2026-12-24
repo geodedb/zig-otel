@@ -176,9 +176,17 @@ pub fn fetch(allocator: std.mem.Allocator, io: std.Io, request: Request) anyerro
         return receive(allocator, &req, request.response_limit) catch cause;
     };
     return receive(allocator, &req, request.response_limit) catch |err| switch (err) {
-        error.ReadFailed => connection.stream_reader.err orelse err,
+        error.ReadFailed => readError(connection) orelse err,
         else => err,
     };
+}
+
+/// Why reading failed. When the socket is fine, TLS found the reason, such as
+/// a connection that ended within a record.
+fn readError(connection: *const std.http.Client.Connection) ?anyerror {
+    // Not `getReadError` alone, which panics when there is no reason.
+    if (connection.stream_reader.err) |err| return err;
+    return if (connection.protocol == .tls) connection.getReadError() else null;
 }
 
 fn send(req: *std.http.Client.Request, payload: []const u8) !void {

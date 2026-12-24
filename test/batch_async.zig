@@ -43,7 +43,9 @@ test "BatchSpanProcessor async drain exports all spans" {
         const s = try tracer.startSpan(.empty(), "x", .{});
         s.end(null);
     }
-    try bsp.processor().forceFlush(1_000);
+    // The limit only ends a failing test: on a busy machine the workers may
+    // not run for seconds.
+    try bsp.processor().forceFlush(60_000);
     try std.testing.expectEqual(@as(usize, 200), rec.spans.items.len);
 }
 

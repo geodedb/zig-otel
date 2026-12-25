@@ -33,7 +33,7 @@
 
 const std = @import("std");
 
-pub const version: []const u8 = "0.1.30";
+pub const version: []const u8 = "0.1.33";
 pub const build_options = @import("build_options");
 
 pub const api = struct {
@@ -120,6 +120,9 @@ pub const exporters = struct {
                 pub fn requestCount(_: *const Server) usize {
                     return 0;
                 }
+                pub fn lastRequest(_: *Server, _: std.mem.Allocator) ![]u8 {
+                    return error.SkipZigTest;
+                }
                 pub fn shutdown(_: *Server) void {}
             };
             pub fn startLoopbackGrpc(_: anytype) !*Server {
@@ -141,6 +144,7 @@ pub const internal = struct {
     pub const clock = @import("internal/clock.zig");
     pub const id = @import("internal/id.zig");
     pub const redact = @import("internal/redact.zig");
+    pub const time_limit = @import("internal/time_limit.zig");
     pub const ring_buffer = @import("internal/ring_buffer.zig");
     pub const json_codec = @import("internal/json_codec.zig");
 };
@@ -163,6 +167,35 @@ pub const Error = error{
     TelemetryDropped,
 };
 
-test {
-    std.testing.refAllDecls(@This());
+// Zig analyses a function only when something references it, and
+// `std.testing.refAllDecls` stops at the first namespace level. That let
+// `sdk.config.resolve` stop compiling unnoticed (ENG-8119), and it also left
+// the `test` blocks inside the imported files unrun. Referencing every public
+// declaration at every depth covers both.
+test "every public declaration compiles" {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        // Standard library type re-exported by the SDK; not ours to analyse.
+        var visited: []const type = &.{sdk.config.EnvMap};
+        referenceAll(@This(), &visited);
+    }
+}
+
+fn referenceAll(comptime T: type, comptime visited: *[]const type) void {
+    for (visited.*) |seen| if (seen == T) return;
+    visited.* = visited.* ++ .{T};
+    for (std.meta.declarations(T)) |decl| {
+        // Deliberate @compileError unless -Ddeprecated_span_events=true.
+        if (T == api.trace.Span and !build_options.deprecated_span_events and
+            std.mem.eql(u8, decl.name, "addEvent")) continue;
+        const field = @field(T, decl.name);
+        if (@TypeOf(field) == type) {
+            switch (@typeInfo(field)) {
+                .@"struct", .@"enum", .@"union", .@"opaque" => referenceAll(field, visited),
+                else => {},
+            }
+        } else {
+            _ = &@field(T, decl.name);
+        }
+    }
 }

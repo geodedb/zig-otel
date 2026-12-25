@@ -346,7 +346,8 @@ test "no-op tracer returns no-op span" {
 }
 
 test "span context survives round-trip" {
-    var dummy: u8 = 0;
+    // Stands in for a *SpanState, so it needs that type's alignment.
+    var dummy: u8 align(@alignOf(SpanState)) = 0;
     const sc: SpanContext = .{
         .trace_id = .{ .bytes = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 } },
         .span_id = .{ .bytes = .{ 17, 18, 19, 20, 21, 22, 23, 24 } },

@@ -24,7 +24,8 @@
 
 const std = @import("std");
 
-inline fn io() std.Io {
+/// Process-wide `Io` for internal code whose public signature takes none.
+pub inline fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 

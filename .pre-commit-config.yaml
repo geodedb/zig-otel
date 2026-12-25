@@ -18,12 +18,12 @@ repos:
       # Formatting
   - id: trailing-whitespace
     args: [--markdown-linebreak-ext=md]
-    exclude: ^(vendor/|dist/|zig-out/|\.zig-cache/)
+    exclude: ^(vendor/|third_party/|dist/|zig-out/|\.zig-cache/)
   - id: end-of-file-fixer
-    exclude: ^(vendor/|dist/|zig-out/|\.zig-cache/|.*\.bin$|.*\.der$|.*\.pem$)
+    exclude: ^(vendor/|third_party/|dist/|zig-out/|\.zig-cache/|.*\.bin$|.*\.der$|.*\.pem$)
   - id: mixed-line-ending
     args: [--fix=lf]
-    exclude: ^(vendor/|dist/|zig-out/)
+    exclude: ^(vendor/|third_party/|dist/|zig-out/)
 
       # Syntax validation
   - id: check-yaml
@@ -72,9 +72,9 @@ repos:
   hooks:
   - id: ruff
     args: [--fix, --exit-non-zero-on-fix]
-    exclude: ^(vendor/|dist/)
+    exclude: ^(vendor/|third_party/|dist/)
   - id: ruff-format
-    exclude: ^(vendor/|dist/)
+    exclude: ^(vendor/|third_party/|dist/)
 
   # =============================================================================
   # Markdown linting
@@ -84,7 +84,7 @@ repos:
   hooks:
   - id: markdownlint
     args: [--fix, --disable, MD013, MD033, MD041, MD024, MD060, MD036, MD051, MD052, MD055, --]
-    exclude: ^(vendor/|dist/|CHANGELOG\.md|specs/)
+    exclude: ^(vendor/|third_party/|dist/|CHANGELOG\.md|specs/)
 
   # =============================================================================
   # YAML formatting
@@ -94,7 +94,7 @@ repos:
   hooks:
   - id: pretty-format-yaml
     args: [--autofix, --indent, '2']
-    exclude: ^(vendor/|dist/|\.gitlab-ci\.yml)
+    exclude: ^(vendor/|third_party/|dist/|\.gitlab-ci\.yml)
 
   # =============================================================================
   # Commit message validation (Conventional Commits)

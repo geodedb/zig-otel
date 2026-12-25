@@ -380,9 +380,8 @@ macOS-specific notes:
 
 ### Windows
 
-Suppressed. No CI job targets Windows for benchmarks. The clock fallback
-path in `src/internal/clock.zig` returns 0 on Windows; bench scenarios
-would report 0 ns timings, making the data meaningless.
+Suppressed. No CI job targets Windows for benchmarks. Until 0.1.33 the clock
+in `src/internal/clock.zig` also returned 0 there (ENG-8142).
 
 ### CPU pinning conventions
 

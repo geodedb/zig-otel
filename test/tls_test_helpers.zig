@@ -18,8 +18,7 @@
 //
 // * `startLoopbackHttps` returns a heap-allocated `Server`. The caller
 //   is responsible for `destroy()` even if `join()` is never called.
-// * `join()` blocks until the server thread exits, then closes the
-//   listening socket. After `join()` it is safe to read `bodyLen()`
+// * `join()` ends the server thread, then closes the listening socket. After `join()` it is safe to read `bodyLen()`
 //   and `serverError()`.
 // * `destroy()` releases the Io context and the heap allocation. It
 //   implicitly joins if the caller has not done so.
@@ -53,6 +52,8 @@ pub const Server = struct {
     /// `serverError()` after `join`.
     err: ?anyerror = null,
     thread: ?std.Thread = null,
+    /// Set by `join`: a connection may now come from there.
+    stopping: std.atomic.Value(bool) = .init(false),
     /// Tracks whether the listening socket has been closed so `destroy`
     /// can safely re-call `join` without double-closing.
     listener_closed: bool = false,
@@ -69,18 +70,21 @@ pub const Server = struct {
         return self.err;
     }
 
-    /// Block until the server thread exits, closing the listening
-    /// socket so any pending `accept` returns. Safe to call multiple
-    /// times. After `join()` returns, `bodyLen()` and `serverError()`
-    /// reflect the final state.
+    /// Block until the server thread exits, and close the listening
+    /// socket. Safe to call multiple times. After `join()` returns,
+    /// `bodyLen()` and `serverError()` reflect the final state.
     pub fn join(self: *Server) void {
+        if (self.thread) |t| {
+            // The thread may still wait for a client. Closing the listener
+            // would not wake it, and it still uses the listener.
+            self.stopping.store(true, .release);
+            if (self.listener.socket.address.connect(self.io, .{ .mode = .stream })) |stream| stream.close(self.io) else |_| {}
+            t.join();
+            self.thread = null;
+        }
         if (!self.listener_closed) {
             self.listener.deinit(self.io);
             self.listener_closed = true;
-        }
-        if (self.thread) |t| {
-            t.join();
-            self.thread = null;
         }
     }
 
@@ -132,10 +136,11 @@ pub fn startLoopbackHttps(allocator: std.mem.Allocator) !*Server {
 
 fn runOnce(self: *Server) void {
     runOnceFallible(self) catch |err| switch (err) {
-        // Accept fails with SocketNotListening when the test calls
-        // `join` before a client connects. That's a clean exit, not a
-        // server bug.
-        error.SocketNotListening => {},
+        // The connection that `join` makes ends without a request. That's a
+        // clean exit, not a server bug.
+        error.HttpConnectionClosing => if (!self.stopping.load(.acquire)) {
+            self.err = err;
+        },
         else => self.err = err,
     };
 }

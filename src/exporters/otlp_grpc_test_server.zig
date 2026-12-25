@@ -24,20 +24,12 @@
 // TLS-wrapped socket, and standing up self-signed certs would only test
 // `std.crypto.tls` and the grpc-zig TLS shim, neither of which we own.
 //
-// Lifecycle:
-//
-// * `startLoopbackGrpc` returns a heap-allocated `Server`. The caller
-//   must call `shutdown()` to release resources.
-// * `requestCount()` is safe to read after the export call returns —
-//   synchronisation comes from the loopback round-trip itself
-//   (`GrpcClient.call` only returns once the server has written the
-//   response trailer).
-// * `endpoint()` returns an `http://127.0.0.1:<port>` URL suitable for
-//   `OtlpConfig.endpoint`.
+// The caller has to call `shutdown()` on the `Server`, after the client has
+// closed its connections. `endpoint()` is for `OtlpConfig.endpoint`.
 
 const std = @import("std");
 const build_options = @import("build_options");
-const id_mod = @import("../internal/id.zig");
+const sync = @import("../internal/sync.zig");
 
 pub const Server = if (build_options.use_devnw_grpc) RealServer else Stub;
 
@@ -59,122 +51,120 @@ const grpc_zig = if (build_options.use_devnw_grpc) @import("grpc_zig") else stru
 
 const RealServer = struct {
     allocator: std.mem.Allocator,
-    threaded: *std.Io.Threaded,
-    io: std.Io,
-    server: *grpc_zig.GrpcServer,
-    bound_port: u16,
-    /// Atomically incremented by the handler each time it is invoked.
-    /// Read by the test after `exportSpans` returns, by which point the
-    /// server thread has at minimum entered the handler once (the client
-    /// only unblocks on response).
-    request_count: std.atomic.Value(usize),
-    thread: ?std.Thread = null,
-    shutdown_flag: std.atomic.Value(bool),
+    threaded: std.Io.Threaded,
+    /// That of `threaded`, except for `accept`.
+    vtable: std.Io.VTable,
+    server: grpc_zig.GrpcServer,
+    /// Connections that `server` admits at a time.
+    max_connections: usize,
+    thread: std.Thread,
+    stopping: std.atomic.Value(bool) = .init(false),
+    mutex: sync.Mutex = .{},
+    request_count: usize = 0,
+    last_request: std.ArrayList(u8) = .empty,
 
     pub fn endpoint(self: *RealServer, buf: []u8) ![]const u8 {
-        return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}", .{self.bound_port});
+        return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}", .{self.server.server.socket.address.getPort()});
     }
 
-    pub fn requestCount(self: *const RealServer) usize {
-        return self.request_count.load(.acquire);
+    pub fn requestCount(self: *RealServer) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.request_count;
     }
 
-    /// Tear down the server: signal shutdown, close the listener (which
-    /// causes the accept loop to error out), join the background
-    /// thread, and free all resources. Safe to call once.
+    /// The message of the latest request; the caller frees it.
+    pub fn lastRequest(self: *RealServer, allocator: std.mem.Allocator) ![]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return allocator.dupe(u8, self.last_request.items);
+    }
+
+    /// Ends all threads of the server before it closes the socket and frees
+    /// what they use. Waits for clients that are still connected.
     pub fn shutdown(self: *RealServer) void {
-        self.shutdown_flag.store(true, .release);
-        // Closing the listening socket forces `accept()` in the server
-        // loop to error out, which terminates the daemon thread cleanly.
-        self.server.server.deinit(self.io);
-        if (self.thread) |t| {
-            t.join();
-            self.thread = null;
-        }
-        self.server.handlers.deinit(self.server.allocator);
-        self.server.health_check.deinit();
-        self.allocator.destroy(self.server);
+        const io = self.ioWithStop();
+        self.stopping.store(true, .release);
+        // The accept loop has no other way to stop, and closing a socket does
+        // not wake a thread that waits in `accept` on Linux.
+        if (self.server.server.socket.address.connect(io, .{ .mode = .stream })) |stream| {
+            stream.close(io);
+        } else |err| std.debug.panic("cannot wake the accept loop: {t}", .{err});
+        self.thread.join();
+        // The threads of connections are detached; each holds a permit.
+        for (0..self.max_connections) |_| self.server.conn_sem.waitUncancelable(io);
+
+        const allocator = self.allocator;
+        active_server = null;
+        self.last_request.deinit(allocator);
+        self.server.deinit();
         self.threaded.deinit();
-        self.allocator.destroy(self.threaded);
-        self.allocator.destroy(self);
+        allocator.destroy(self);
+    }
+
+    fn ioWithStop(self: *RealServer) std.Io {
+        return .{ .userdata = &self.threaded, .vtable = &self.vtable };
     }
 
     fn start(allocator: std.mem.Allocator) !*RealServer {
-        const threaded = try allocator.create(std.Io.Threaded);
-        errdefer allocator.destroy(threaded);
-        threaded.* = std.Io.Threaded.init(allocator, .{});
-        errdefer threaded.deinit();
-
-        const io = threaded.io();
-
-        const inner = try allocator.create(grpc_zig.GrpcServer);
-        errdefer allocator.destroy(inner);
-        // GrpcServer.init binds to 0.0.0.0 (see grpc-zig server.zig:32);
-        // 127.0.0.1-only binding would require touching upstream. Loopback
-        // is safe because the test environment is hermetic.
-        //
-        // GAP-SEC-M-1: generate a fresh per-server token from the OS
-        // CSPRNG so two test runs never share the same loopback secret.
-        // Stash the generated token on the server so a future test that
-        // wants to assert against it can read it back.
-        var token_bytes: [16]u8 = undefined;
-        id_mod.fillCsprngBytesPub(&token_bytes);
-        var token_hex: [32]u8 = undefined;
-        const alphabet = "0123456789abcdef";
-        for (token_bytes, 0..) |b, idx| {
-            token_hex[idx * 2] = alphabet[(b >> 4) & 0x0f];
-            token_hex[idx * 2 + 1] = alphabet[b & 0x0f];
-        }
-        const token = try allocator.dupe(u8, token_hex[0..]);
-        errdefer allocator.free(token);
-        inner.* = try grpc_zig.GrpcServer.init(allocator, io, 0, token);
-        errdefer {
-            inner.handlers.deinit(allocator);
-            inner.health_check.deinit();
-            inner.server.deinit(io);
-        }
-
-        const bound_port = inner.server.socket.address.getPort();
-
-        const srv = try allocator.create(RealServer);
-        errdefer allocator.destroy(srv);
-        srv.* = .{
+        const self = try allocator.create(RealServer);
+        errdefer allocator.destroy(self);
+        self.* = .{
             .allocator = allocator,
-            .threaded = threaded,
-            .io = io,
-            .server = inner,
-            .bound_port = bound_port,
-            .request_count = std.atomic.Value(usize).init(0),
-            .shutdown_flag = std.atomic.Value(bool).init(false),
+            .threaded = .init(allocator, .{}),
+            .vtable = undefined,
+            .server = undefined,
+            .max_connections = undefined,
+            .thread = undefined,
         };
+        errdefer self.threaded.deinit();
+        self.vtable = self.threaded.io().vtable.*;
+        self.vtable.netAccept = acceptUntilStopped;
 
-        // Stash a pointer so the handler can find the counter. The
-        // upstream Handler signature gives us the transport but no user
-        // context; a thread-local pointer lets the handler reach back
-        // into the Server. Loopback tests only run one server per test,
-        // so a single pointer is sufficient.
-        active_server = srv;
-        try inner.handlers.append(allocator, .{
-            .name = "Export",
-            .handler_fn = exportHandler,
-        });
+        // The key only matters with `require_auth`, which stays off.
+        self.server = try .initWithBind(allocator, self.ioWithStop(), "127.0.0.1", 0, "");
+        errdefer self.server.deinit();
+        self.max_connections = self.server.conn_sem.permits;
+        for (export_methods) |method| {
+            try self.server.handlers.append(allocator, .{ .name = method, .handler_fn = exportHandler });
+        }
 
-        srv.thread = try std.Thread.spawn(.{}, runDaemon, .{srv});
-        return srv;
+        active_server = self;
+        errdefer active_server = null;
+        self.thread = try std.Thread.spawn(.{}, runDaemon, .{self});
+        return self;
     }
 };
 
-/// Single-test global pointer back to the active loopback server. The
-/// upstream `Handler` signature has no opaque-context slot, so we cannot
-/// pass `srv` through `handler_fn`. Loopback tests are sequential and
-/// only spin up one server at a time.
+const export_methods = [_][]const u8{
+    "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+    "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
+    "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+};
+
+/// The upstream `Handler` signature has no context, so the handler finds its
+/// server here. Loopback tests run one server at a time.
 var active_server: ?*RealServer = null;
 
-fn runDaemon(srv: *RealServer) void {
-    srv.server.start() catch {
-        // Expected to fail with `error.SocketNotListening` (or similar)
-        // when `shutdown()` closes the listener. Any other error is
-        // swallowed because the test asserts via `requestCount()`.
+/// `Io.VTable.netAccept` that fails once the server is to stop, which ends the
+/// loop in `GrpcServer.start`.
+fn acceptUntilStopped(
+    userdata: ?*anyopaque,
+    listener: std.Io.net.Socket.Handle,
+    options: std.Io.net.Server.AcceptOptions,
+) std.Io.net.Server.AcceptError!std.Io.net.Socket {
+    const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata));
+    const self: *RealServer = @alignCast(@fieldParentPtr("threaded", threaded));
+    const io = threaded.io();
+    const socket = try io.vtable.netAccept(userdata, listener, options);
+    if (!self.stopping.load(.acquire)) return socket;
+    socket.close(io);
+    return error.SocketNotListening;
+}
+
+fn runDaemon(self: *RealServer) void {
+    self.server.start() catch |err| {
+        if (!self.stopping.load(.acquire)) std.debug.panic("the loopback gRPC server stopped: {t}", .{err});
     };
 }
 
@@ -184,17 +174,20 @@ fn exportHandler(
     request: []const u8,
     _: []const u8,
     trans: *TransportType,
-    allocator: std.mem.Allocator,
+    _: std.mem.Allocator,
 ) anyerror!void {
-    _ = request;
-    _ = allocator;
-    if (active_server) |srv| {
-        _ = srv.request_count.fetchAdd(1, .release);
+    const self = active_server.?;
+    {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.request_count += 1;
+        self.last_request.clearRetainingCapacity();
+        try self.last_request.appendSlice(self.allocator, request);
     }
-    // OTLP/gRPC TraceService.Export reply is `ExportTraceServiceResponse`,
-    // which is empty when there are no rejected spans. An empty protobuf
-    // message is the empty byte string.
-    try trans.writeMessage("");
+    // The reply of all three services is empty when nothing was rejected. The
+    // client closes the connection as soon as it has the message, which may be
+    // before the trailers are sent. If it misses the message, its export fails.
+    trans.writeMessage("") catch {};
 }
 
 // ---------------------------------------------------------------------------
@@ -208,8 +201,12 @@ const Stub = struct {
         return error.SkipZigTest;
     }
 
-    pub fn requestCount(_: *const Stub) usize {
+    pub fn requestCount(_: *Stub) usize {
         return 0;
+    }
+
+    pub fn lastRequest(_: *Stub, _: std.mem.Allocator) ![]u8 {
+        return error.SkipZigTest;
     }
 
     pub fn shutdown(_: *Stub) void {}

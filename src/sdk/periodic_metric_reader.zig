@@ -27,11 +27,15 @@
 // signalling pair. Multiple readers on one provider are supported.
 
 const std = @import("std");
+const time_limit = @import("../internal/time_limit.zig");
 const exp = @import("export.zig");
 const sdk_metrics = @import("metrics.zig");
 const config_mod = @import("config.zig");
-const clock_mod = @import("../internal/clock.zig");
 const internal_sync = @import("../internal/sync.zig");
+const serial_export = @import("serial_export.zig");
+const TurnLock = @import("../internal/turn_lock.zig").TurnLock;
+
+const log = std.log.scoped(.otel);
 
 /// Zero-arg `Mutex` used to guard the reader's shutdown / flush
 /// signalling. This is the shared `internal/sync.zig` `Mutex` — a thin
@@ -157,6 +161,8 @@ pub const PeriodicMetricReader = struct {
     exporter: exp.MetricExporter,
     interval_ms: u64,
     export_timeout_ms: u64,
+    /// The limit of every export but the last. Shutdown sets it.
+    deadline: time_limit.Deadline = .{},
 
     /// Guards `state` + `flush_pending` + `flush_completed_seq` + the
     /// shutdown wake-up signalling. Held only briefly; the long-running
@@ -164,6 +170,11 @@ pub const PeriodicMetricReader = struct {
     /// doesn't block shutdown.
     mu: ReaderMutex = .{},
     cond: ReaderCondition = .{},
+    /// Held during each collect+export: without the thread, every caller of
+    /// `forceFlush` exports itself. Taken before `mu`.
+    export_mutex: TurnLock = .{},
+    /// The exporter was shut down. Guarded by `export_mutex`.
+    closed: bool = false,
     /// Bumped every time the worker finishes an export cycle. `forceFlush`
     /// captures the current value, signals `flush_pending`, then waits
     /// until the worker's counter advances past it.
@@ -174,6 +185,8 @@ pub const PeriodicMetricReader = struct {
     shutdown_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     state: ReaderState = .idle,
     thread: ?std.Thread = null,
+    /// Stack of the reader's thread, which collects and exports.
+    stack_size: usize = std.Thread.SpawnConfig.default_stack_size,
 
     /// QN-NEW-5: export-failure surfacing. `collectAndExport` records the
     /// last export error here and bumps `failed_exports` instead of
@@ -199,22 +212,28 @@ pub const PeriodicMetricReader = struct {
         };
     }
 
+    /// Point the reader at the provider's current address. Has no effect
+    /// once the reader was started or shut down.
+    pub fn attach(self: *PeriodicMetricReader, provider: *sdk_metrics.MeterProvider) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.state == .idle) self.provider = provider;
+    }
+
     /// Spawn the timer thread. Idempotent — calling on an already-running
     /// reader is a no-op so callers can plumb start() through builders
-    /// without extra bookkeeping.
+    /// without extra bookkeeping. Fails in single-threaded builds, where
+    /// `forceFlush` and `shutdown` export on the calling thread.
     pub fn start(self: *PeriodicMetricReader) !void {
+        if (@import("builtin").single_threaded) return error.ThreadsUnavailable;
         self.mu.lock();
-        if (self.state == .running) {
-            self.mu.unlock();
-            return;
-        }
-        if (self.state == .stopped) {
-            self.mu.unlock();
-            return error.ReaderShutDown;
-        }
+        defer self.mu.unlock();
+        if (self.state == .running) return;
+        if (self.state == .stopped) return error.ReaderShutDown;
+        // Spawned under the lock: a `forceFlush` that saw `.running` without
+        // the thread would export inline, next to the worker's own export.
+        self.thread = try std.Thread.spawn(.{ .stack_size = self.stack_size }, timerLoop, .{self});
         self.state = .running;
-        self.mu.unlock();
-        self.thread = try std.Thread.spawn(.{}, timerLoop, .{self});
     }
 
     /// Synchronously trigger a collect+export and wait for it to
@@ -222,13 +241,18 @@ pub const PeriodicMetricReader = struct {
     /// before the worker drains the request. Safe to call before
     /// `start()` — runs the cycle inline on the calling thread.
     pub fn forceFlush(self: *PeriodicMetricReader, timeout_ms: u64) !void {
+        // It would wait for its own caller.
+        if (serial_export.insideExporter()) return error.CalledByExporter;
         self.mu.lock();
         if (self.state != .running or self.thread == null) {
             // Inline path: run the cycle on the caller's thread so
             // `forceFlush` works even when `start()` hasn't been called.
             self.mu.unlock();
-            try self.collectAndExport();
-            return;
+            const outer = time_limit.start(timeout_ms);
+            defer outer.end();
+            const scope = time_limit.follow(&self.deadline);
+            defer scope.end();
+            return self.collectAndExport();
         }
         const target_seq = self.flush_completed_seq + 1;
         // QN-NEW-5: snapshot the failure count under `mu` so we can tell
@@ -240,21 +264,14 @@ pub const PeriodicMetricReader = struct {
         self.flush_pending = true;
         self.cond.signal();
 
-        const deadline_ns: u64 = timeout_ms * std.time.ns_per_ms;
-        var elapsed_ns: u64 = 0;
-        const start_ns: u64 = nanosNow();
+        const deadline = time_limit.after(timeout_ms);
         while (self.flush_completed_seq < target_seq) {
-            if (timeout_ms == 0) {
-                self.mu.unlock();
-                return error.ExportTimeout;
-            }
-            const remaining: u64 = if (deadline_ns > elapsed_ns) deadline_ns - elapsed_ns else 0;
+            const remaining = time_limit.remainingNs(deadline);
             if (remaining == 0) {
                 self.mu.unlock();
                 return error.ExportTimeout;
             }
             self.cond.timedWait(&self.mu, remaining) catch {};
-            elapsed_ns = nanosNow() - start_ns;
         }
         // Cycle completed. If the worker's export failed during it, surface
         // the captured error rather than reporting success.
@@ -268,36 +285,70 @@ pub const PeriodicMetricReader = struct {
 
     /// Stop the timer thread and shut the exporter down. After this
     /// returns the reader is permanently inert. Idempotent.
+    ///
+    /// An export that is already running gets up to
+    /// `time_limit.shutdown_timeout_ms` to end, and after it a last one gets
+    /// as much again. The last one is left out if the running one timed out.
+    /// An exporter that ignores this limit prolongs the wait. Called by the
+    /// exporter or an instrument's callback, this does nothing but log a
+    /// warning, because it would wait for its own caller.
     pub fn shutdown(self: *PeriodicMetricReader) void {
+        if (serial_export.calledByOwnExporter(&self.export_mutex, "metrics")) return;
+        self.finish();
+    }
+
+    fn finish(self: *PeriodicMetricReader) void {
         self.mu.lock();
         if (self.state == .stopped) {
             self.mu.unlock();
             return;
         }
         self.state = .stopped;
+        const failed_before = self.failed_exports;
         self.shutdown_requested.store(true, .release);
         self.cond.broadcast();
         self.mu.unlock();
 
+        const shutdown_limit = time_limit.after(time_limit.shutdown_timeout_ms);
+        self.deadline.shorten(time_limit.earliest(time_limit.current(), shutdown_limit));
         if (self.thread) |t| {
             t.join();
             self.thread = null;
         }
-
-        // One last best-effort flush so any final aggregations make it
-        // out before the exporter closes.
-        self.collectAndExport() catch {};
+        self.exportLast(failed_before) catch |err| {
+            log.warn("metrics not exported before shutdown: {t}", .{err});
+        };
+        // Callers of `forceFlush` may still be exporting.
+        self.export_mutex.lock();
+        defer self.export_mutex.unlock();
+        self.closed = true;
         self.exporter.shutdown();
     }
 
+    fn exportLast(self: *PeriodicMetricReader, failed_before: u64) !void {
+        self.mu.lock();
+        const timed_out = self.failed_exports != failed_before and self.last_export_error.? == error.Timeout;
+        self.mu.unlock();
+        // The collector does not answer; do not wait for it again.
+        if (timed_out) return error.Timeout;
+        const scope = time_limit.start(time_limit.shutdown_timeout_ms);
+        defer scope.end();
+        try self.collectAndExport();
+    }
+
+    /// Must not be called by the exporter or an instrument's callback: the
+    /// reader's thread would wait for itself. It is not ignored there like
+    /// `shutdown`, because the caller goes on to free what the export uses.
     pub fn deinit(self: *PeriodicMetricReader) void {
-        // Idempotent shutdown so callers that wire `defer reader.deinit()`
-        // before calling `start()` still tear down cleanly.
-        self.shutdown();
+        // Idempotent, so callers that wire `defer reader.deinit()` before
+        // calling `start()` still tear down cleanly.
+        self.finish();
     }
 
     fn timerLoop(self: *PeriodicMetricReader) void {
-        const interval_ns: u64 = self.interval_ms * std.time.ns_per_ms;
+        const scope = time_limit.follow(&self.deadline);
+        defer scope.end();
+        const interval_ns: u64 = self.interval_ms *| std.time.ns_per_ms;
         while (true) {
             self.mu.lock();
             if (self.shutdown_requested.load(.acquire)) {
@@ -332,11 +383,13 @@ pub const PeriodicMetricReader = struct {
     }
 
     /// Drive `MeterProvider.collect()` and pipe the snapshot through
-    /// the exporter. Honors `export_timeout_ms` via the exporter's own
-    /// `forceFlush` deadline knob (the OTLP exporters propagate the
-    /// timeout into the underlying HTTP/gRPC client; the in-memory
-    /// recorder is synchronous and the timeout is a no-op for it).
+    /// the exporter. `export_timeout_ms` is passed to the exporter's
+    /// `forceFlush`; the built-in exporters export synchronously and do not
+    /// enforce it.
     fn collectAndExport(self: *PeriodicMetricReader) !void {
+        if (!self.export_mutex.lockInTime()) return error.ExportTimeout;
+        defer self.export_mutex.unlock();
+        if (self.closed) return error.ReaderShutDown;
         const snap = sdk_metrics.collect(self.provider, self.allocator) catch |err| {
             // collect() can OOM; surface the error to forceFlush
             // callers but don't take the timer thread down.
@@ -344,13 +397,17 @@ pub const PeriodicMetricReader = struct {
         };
         defer sdk_metrics.freeSnapshot(self.allocator, snap);
         if (snap.len == 0) return;
+        const inside = serial_export.Inside.begin();
+        defer inside.end();
 
         // QN-NEW-5: capture export failures instead of swallowing them so
         // `forceFlush` can surface the underlying rejection (the collector
         // refused the data) rather than only ever reporting timeouts.
-        if (self.exporter.exportMetrics(snap)) |_| {
-            // exported (the in-memory recorder / OTLP path returned a
-            // result); fall through to the flush below.
+        if (self.exporter.exportMetrics(snap)) |result| {
+            if (result == .failure) {
+                self.recordExportError(error.ExportFailed);
+                return error.ExportFailed;
+            }
         } else |err| {
             self.recordExportError(err);
             return err;
@@ -374,12 +431,6 @@ pub const PeriodicMetricReader = struct {
         self.mu.unlock();
     }
 };
-
-/// Read the wall clock as nanoseconds. Used only for `forceFlush`
-/// deadline accounting — no metric data uses this clock.
-fn nanosNow() u64 {
-    return clock_mod.unixNanoNow();
-}
 
 // ----------------------------------------------------------------------
 // Lifecycle, force-flush, prompt-shutdown, idempotent-shutdown, and

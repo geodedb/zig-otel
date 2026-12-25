@@ -54,19 +54,17 @@ pub const Context = struct {
         return c;
     }
 
-    pub fn withBaggage(self: Context, baggage: Baggage) Context {
+    /// Borrows `baggage`, which must outlive the returned Context and every
+    /// copy of it.
+    pub fn withBaggage(self: Context, baggage: *const Baggage) Context {
         var c = self;
-        // The caller owns `baggage`; the Context borrows its address.
-        c.baggage = &storageOf(baggage);
+        c.baggage = baggage;
         return c;
     }
 
-    /// Variant that stores a borrowed Baggage pointer directly. Use this
-    /// when the lifetime/ownership of the baggage value is non-trivial.
+    /// Earlier name of `withBaggage`; both do the same.
     pub fn withBaggageRef(self: Context, baggage_ref: *const Baggage) Context {
-        var c = self;
-        c.baggage = baggage_ref;
-        return c;
+        return self.withBaggage(baggage_ref);
     }
 
     pub fn activeSpanContext(self: Context) ?SpanContext {
@@ -83,15 +81,6 @@ pub const Context = struct {
         return self.baggage;
     }
 };
-
-/// Internal pin so `withBaggage(value)` returns something with a stable
-/// address. Test harnesses that rely on this should prefer `withBaggageRef`.
-threadlocal var pinned: ?Baggage = null;
-
-fn storageOf(b: Baggage) *const Baggage {
-    pinned = b;
-    return &pinned.?;
-}
 
 /// Ambient (thread-local) current Context.
 ///
@@ -147,6 +136,28 @@ test "withSpanContext stores the context" {
     const got = c.activeSpanContext().?;
     try std.testing.expectEqualSlices(u8, sc.trace_id.bytes[0..], got.trace_id.bytes[0..]);
     try std.testing.expect(got.flags.sampled);
+}
+
+test "withBaggage exposes the given baggage" {
+    var bag = Baggage.init(std.testing.allocator);
+    defer bag.deinit();
+    try bag.put("user.id", "u-1", null);
+    const c = Context.empty().withBaggage(&bag);
+    try std.testing.expectEqualStrings("u-1", c.activeBaggage().?.get("user.id").?);
+}
+
+test "contexts with different baggage stay independent" {
+    var alice = Baggage.init(std.testing.allocator);
+    defer alice.deinit();
+    try alice.put("tenant", "alice", null);
+    var bob = Baggage.init(std.testing.allocator);
+    defer bob.deinit();
+    try bob.put("tenant", "bob", null);
+
+    const c1 = Context.empty().withBaggage(&alice);
+    const c2 = Context.empty().withBaggage(&bob);
+    try std.testing.expectEqualStrings("alice", c1.activeBaggage().?.get("tenant").?);
+    try std.testing.expectEqualStrings("bob", c2.activeBaggage().?.get("tenant").?);
 }
 
 test "withBaggageRef preserves caller-owned baggage" {

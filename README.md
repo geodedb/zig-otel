@@ -139,21 +139,43 @@ See [`examples/basic.zig`](examples/basic.zig) and
 
 ```text
 OTEL_SDK_DISABLED               true|false (default false)
-OTEL_LOG_LEVEL                  trace|debug|info|warn|error
-OTEL_TRACES_SAMPLER             always_on|always_off|parentbased_*|traceidratio
-OTEL_TRACES_SAMPLER_ARG         0.0..1.0
+OTEL_LOG_LEVEL                  parsed, no effect (warnings use std.log, scope otel)
+OTEL_TRACES_SAMPLER             always_on|always_off|traceidratio|parentbased_always_on|
+                                parentbased_always_off|parentbased_traceidratio
+                                (default always_on)
+OTEL_TRACES_SAMPLER_ARG         0.0..1.0 for the two ratio samplers (default 1.0)
 OTEL_TRACES_EXPORTER            otlp|console|memory|none
 OTEL_METRICS_EXPORTER           otlp|console|prometheus|none
 OTEL_LOGS_EXPORTER              otlp|console|none
 OTEL_EXPORTER_OTLP_ENDPOINT     http(s)://host:port (default http://localhost:4318)
-OTEL_EXPORTER_OTLP_PROTOCOL     http/protobuf|http/json|grpc
-OTEL_EXPORTER_OTLP_TIMEOUT      milliseconds (default 10000)
+OTEL_EXPORTER_OTLP_PROTOCOL     http/protobuf|http/json (grpc: warns, sends http/protobuf)
+OTEL_EXPORTER_OTLP_TIMEOUT      milliseconds per export (default 10000)
 OTEL_EXPORTER_OTLP_HEADERS      key=val,key=val (passed verbatim)
 OTEL_SERVICE_NAME               service.name resource attribute
-OTEL_RESOURCE_ATTRIBUTES        comma-separated k=v list
-OTEL_PROPAGATORS                tracecontext|baggage|b3|jaeger|composite
+OTEL_RESOURCE_ATTRIBUTES        comma-separated k=v list, percent-encoded
+OTEL_PROPAGATORS                list of tracecontext|baggage|b3|b3multi|jaeger|none
+OTEL_BSP_*                      batch span processor sizes and delay
+OTEL_METRIC_EXPORT_INTERVAL     milliseconds (default 60000)
 OTEL_CONFIG_FILE                path to YAML declarative config
 ```
+
+`TracerProvider.initFromConfig` and its metric and log counterparts apply these
+settings; the `Config` may be freed afterwards. Some points to know:
+
+- Metrics are exported periodically once a metrics exporter is chosen, in the
+  environment, YAML or code. With no exporter configured nothing is exported.
+  The reader runs on its own thread, so the allocator must be thread-safe.
+- OTLP over HTTP needs a build with `-Dotel_use_devnw_tls=true`. OTLP/gRPC
+  exporters built from configuration do not send. Both cases log a warning.
+- `resolve` cannot tell a value in code that equals its default from one left
+  out, and then keeps the environment's. List such fields in `explicit`:
+  `resolve(allocator, .{ .explicit = .initMany(&.{ .sampler, .traces_exporter }) })`
+  always records and prints to stdout.
+- Propagators are not installed by the providers. Build them with
+  `otel.sdk.config.propagatorBundleFromConfig`.
+
+[`docs/SPEC_COMPLIANCE.md`](docs/SPEC_COMPLIANCE.md#configuration-settings-and-their-effect)
+lists the effect of every setting and what is not supported.
 
 YAML schema (subset, see [`docs/SPEC_COMPLIANCE.md`](docs/SPEC_COMPLIANCE.md)):
 
@@ -174,6 +196,29 @@ logger_provider:
 Code-supplied overrides win over YAML, which wins over env, which wins over
 defaults. Validation failures are fatal (return `error.InvalidConfig`).
 
+`otel.sdk.config.resolve(allocator, overrides)` reads the live process
+environment. It can do so in any program that links libc, on Windows, and in
+executables started by Zig's own startup code. Elsewhere it returns
+`error.EnvironmentUnavailable`: in a Linux library built without libc and loaded
+by a foreign program, in an executable with its own entry point, and after a
+program without libc replaced `std.Options.debug_threaded_io`. With libc, no
+other thread may call `setenv` during `resolve`.
+
+Variables set to an empty value count as unset. `OTEL_RESOURCE_ATTRIBUTES` is
+percent-decoded, and discarded as a whole when any part of it is malformed.
+
+Where `resolve` cannot be used, pass the environment in instead:
+
+```zig
+pub fn main(init: std.process.Init) !void {
+    var cfg = try otel.sdk.config.resolveWithEnvMap(init.gpa, null, init.environ_map);
+    defer cfg.deinit(init.gpa);
+}
+```
+
+`otel.sdk.resource.envMapDetector(env_map)` is the same alternative for
+`envDetector()`.
+
 ## Build, test, golden
 
 ```bash
@@ -181,6 +226,8 @@ zig version                                        # must print 0.16.0
 zig fmt --check build.zig src test tools examples  # zero diff
 zig build test -Doptimize=Debug                    # leak-free
 zig build test -Doptimize=ReleaseSafe              # leak-free
+zig build test -Dtsan=true                         # reports no race but its own
+zig build test -Dtsan=true -Dotel_use_devnw_pool=true  # also the batch processor with the pool
 zig build golden -- trace-context                  # exact stdout match
 zig build golden -- signals                        # exact stdout match
 zig build golden -- invalid-traceparent            # exit 2, stderr message
@@ -216,15 +263,20 @@ the hermetic stdlib build keeps working.
 Every flag is independently testable; the stdlib path remains the
 default for hermetic CI. Pinned commit SHAs and Zig package hashes live
 in `build.zig.zon`. See `docs/DEPENDENCIES.md` for the per-row
-rationale, including known caveats (e.g. the gRPC loopback test is
-currently skipped pending an upstream HTTP/2 framing fix).
+rationale, including known caveats.
 
 ## Compatibility
 
 - Zig: exactly 0.16.0 (uses `std.process.Init`, `std.Io.Writer`,
   `std.os.linux.clock_gettime`).
-- Platforms: Linux x86_64 and macOS aarch64. Other targets compile but the
-  process-detector falls back to empty.
+- Platforms: Linux x86_64 and macOS aarch64. Windows x86_64 compiles and has
+  been tested only under Wine, not in CI; the host detector omits `host.name`
+  there. Systems without an operating system clock or random source
+  (freestanding, UEFI) need their own `Clock` and `IdGenerator`.
+- Static libraries on Windows: a C program that links a Zig static library
+  built with this package must also link `bcrypt` (`-lbcrypt`, or
+  `bcrypt.lib` with MSVC). Where Zig links the program or DLL, it adds
+  `bcrypt` itself.
 - Tests: hermetic — no network access, no environment dependence outside
   the explicit `OTEL_*` cases under test.
 

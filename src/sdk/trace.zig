@@ -4,12 +4,14 @@
 // Trace SDK — TracerProvider, samplers, and Span lifecycle.
 
 const std = @import("std");
+const time_limit = @import("../internal/time_limit.zig");
 const trace_api = @import("../api/trace.zig");
 const ctx_mod = @import("../api/context.zig");
 const id_mod = @import("../internal/id.zig");
 const clock_mod = @import("../internal/clock.zig");
 const attrs_mod = @import("../internal/attributes.zig");
-const Resource = @import("resource.zig").Resource;
+const resource_mod = @import("resource.zig");
+const Resource = resource_mod.Resource;
 const exp = @import("export.zig");
 const span_pool = @import("span_pool.zig");
 const config_mod = @import("config.zig");
@@ -85,7 +87,9 @@ pub const TraceIdRatio = struct {
     pub fn init(ratio: f64) TraceIdRatio {
         const clamped = std.math.clamp(ratio, 0.0, 1.0);
         const max: f64 = @floatFromInt(std.math.maxInt(u64));
-        const t = @as(u64, @intFromFloat(@floor(clamped * max)));
+        // maxInt(u64) rounds up to 2^64 as f64, so a ratio of 1.0 does not
+        // fit in u64; lossyCast saturates.
+        const t = std.math.lossyCast(u64, @floor(clamped * max));
         return .{ .threshold = t };
     }
 
@@ -138,6 +142,31 @@ pub const TraceConfig = struct {
     disabled: bool = false,
 };
 
+/// The sampler a `Config` describes. `Sampler` handles point at the structs
+/// behind them, so these live at a fixed heap address owned by the provider.
+const ConfiguredSampler = struct {
+    ratio: TraceIdRatio,
+    parent: ParentBased,
+    sampler: Sampler,
+
+    fn create(allocator: std.mem.Allocator, kind: config_mod.SamplerKind, ratio: f64) !*ConfiguredSampler {
+        const self = try allocator.create(ConfiguredSampler);
+        self.ratio = TraceIdRatio.init(ratio);
+        self.parent = ParentBased.init(switch (kind) {
+            .parentbased_always_off => alwaysOff(),
+            .parentbased_traceidratio => self.ratio.sampler(),
+            else => alwaysOn(),
+        });
+        self.sampler = switch (kind) {
+            .always_on => alwaysOn(),
+            .always_off => alwaysOff(),
+            .traceidratio => self.ratio.sampler(),
+            .parent_based, .parentbased_always_off, .parentbased_traceidratio => self.parent.sampler(),
+        };
+        return self;
+    }
+};
+
 pub const TracerProvider = struct {
     allocator: std.mem.Allocator,
     config: TraceConfig,
@@ -165,6 +194,8 @@ pub const TracerProvider = struct {
     /// manually-wired-`default_exporter` path so existing callers don't
     /// see a behaviour change.
     owned_exporter: ?exporter_factory.OwnedSpanExporter = null,
+    /// Set by `initFromConfig`; `sampler` points into it.
+    owned_sampler: ?*ConfiguredSampler = null,
 
     pub const DefaultProcessor = union(enum) {
         none,
@@ -178,11 +209,13 @@ pub const TracerProvider = struct {
         if (config.resource) |r| {
             resource_ptr = r;
         } else {
-            const owned = try allocator.create(Resource);
-            owned.* = try @import("resource.zig").defaultResource(allocator);
-            resource_ptr = owned;
+            resource_ptr = try resource_mod.createDefault(allocator);
             owns_resource = true;
         }
+        errdefer if (owns_resource) {
+            resource_ptr.deinit();
+            allocator.destroy(resource_ptr);
+        };
 
         const pool_ptr = try allocator.create(span_pool.Pool);
         errdefer allocator.destroy(pool_ptr);
@@ -204,15 +237,16 @@ pub const TracerProvider = struct {
             self.id_generator = g;
         } else {
             const random = try allocator.create(id_mod.Random);
-            // GAP-SEC-H-5: seed from the OS CSPRNG so trace IDs are
-            // unpredictable across processes and TracerProvider
-            // instances. The previous hardcoded 0xC0DE_C0DE made every
-            // run produce the same first ID stream, which lets an
-            // observer correlate traces across deployments.
+            // GAP-SEC-H-5: seed from the OS CSPRNG so that processes and
+            // TracerProvider instances do not repeat each other's IDs. The
+            // previous hardcoded 0xC0DE_C0DE made every run produce the
+            // same IDs. They are random enough to be unique, but not
+            // secret: an observer may compute further IDs from a few.
             random.* = id_mod.Random.initFromCsprng();
             self.default_random = random;
             self.id_generator = random.generator();
         }
+        errdefer if (self.default_random) |random| allocator.destroy(random);
 
         if (config.processors.len > 0) {
             const owned = try allocator.alloc(exp.SpanProcessor, config.processors.len);
@@ -235,25 +269,30 @@ pub const TracerProvider = struct {
         return self;
     }
 
+    /// `shutdown`, and release the memory. The same applies to its caller, and
+    /// no thread may start or end a span of this provider any more.
     pub fn deinit(self: *TracerProvider) void {
-        for (self.processors) |p| p.shutdown();
+        self.shutdown();
+        // Before the pool: spans still queued or being exported go back to it.
+        switch (self.default_processor) {
+            .none => {},
+            .simple => |sp| self.allocator.destroy(sp),
+            .batch => |bsp| bsp.deinit(),
+        }
         // Drain the pool BEFORE freeing the pool struct so any
         // pooled SpanStates run their final deinit while the
         // child allocator is still valid.
         self.pool.deinit();
         self.allocator.destroy(self.pool);
         self.allocator.free(self.processors);
-        switch (self.default_processor) {
-            .none => {},
-            .simple => |sp| self.allocator.destroy(sp),
-            .batch => |bsp| bsp.deinit(),
-        }
         // Order: free the factory-allocated exporter LAST among the
         // export-pipeline pieces so the processor's `shutdown` can
         // observe a live exporter. By this point all processors have
         // shut down and we hold the only reference.
         if (self.owned_exporter) |*owned| owned.deinit();
         self.owned_exporter = null;
+        if (self.owned_sampler) |s| self.allocator.destroy(s);
+        self.owned_sampler = null;
         if (self.default_random) |r| self.allocator.destroy(r);
         if (self.owns_resource) {
             self.resource.deinit();
@@ -274,23 +313,36 @@ pub const TracerProvider = struct {
     /// behaviour of leaving `default_exporter = null` on a manual
     /// `init` call).
     ///
-    /// `cfg` is borrowed; the caller owns its lifetime. The provider
-    /// only reads enum/numeric fields off `cfg.traces` plus the OTLP
-    /// configuration — no string slices are retained.
+    /// The sampler comes from `cfg.traces.sampler` and `sampler_arg`, the
+    /// resource from `cfg.service_name` and `cfg.resource_attributes` on top
+    /// of the SDK defaults, and the batch settings from `cfg.bsp`
+    /// (`OTEL_BSP_*`; GAP-ENV-BSP, #33). `cfg.bsp.schedule_delay_ms` needs a
+    /// build with `-Dotel_use_devnw_pool=true`; `cfg.bsp.export_timeout_ms`
+    /// is not enforced.
     ///
-    /// Optional knobs are sourced from `cfg.bsp` — same env-var family
-    /// (`OTEL_BSP_*`) the manual path uses (GAP-ENV-BSP, #33).
+    /// `cfg` is only read during the call. The provider and its exporter
+    /// copy what they keep, so the Config may be freed before the provider.
     pub fn initFromConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Config) !TracerProvider {
         var owned = try exporter_factory.spanExporterFromConfig(allocator, cfg);
         errdefer if (owned) |*o| o.deinit();
+        const resource = try resource_mod.createFromSettings(allocator, cfg.service_name, cfg.resource_attributes, cfg.resourceAttributesEncoding());
+        errdefer {
+            resource.deinit();
+            allocator.destroy(resource);
+        }
+        const configured = try ConfiguredSampler.create(allocator, cfg.traces.sampler, cfg.traces.sampler_arg);
+        errdefer allocator.destroy(configured);
 
+        const bsp = cfg.bsp.normalized();
         const trace_cfg: TraceConfig = .{
+            .resource = resource,
+            .sampler = configured.sampler,
             .default_exporter = if (owned) |o| o.exporter else null,
             .bsp_options = .{
-                .schedule_delay_ms = cfg.bsp.schedule_delay_ms,
-                .export_timeout_ms = cfg.bsp.export_timeout_ms,
-                .max_queue_size = cfg.bsp.max_queue_size,
-                .max_export_batch_size = cfg.bsp.max_export_batch_size,
+                .schedule_delay_ms = bsp.schedule_delay_ms,
+                .export_timeout_ms = bsp.export_timeout_ms,
+                .max_queue_size = bsp.max_queue_size,
+                .max_export_batch_size = bsp.max_export_batch_size,
                 .async_workers = 1,
             },
             .disabled = cfg.disabled,
@@ -301,15 +353,35 @@ pub const TracerProvider = struct {
         // doesn't re-deinit it.
         self.owned_exporter = owned;
         owned = null;
+        self.owns_resource = true;
+        self.owned_sampler = configured;
         return self;
     }
 
+    /// Export what is queued, for up to `time_limit.shutdown_timeout_ms`, and
+    /// close the exporters. What is left then is dropped, as is everything
+    /// after a collector let an export time out.
+    ///
+    /// It takes longer when an exporter ignores the time limit, because that
+    /// still uses the spans. Must not be called by an exporter or a processor
+    /// in `onEnd`: it would wait for its own caller for ever.
     pub fn shutdown(self: *TracerProvider) void {
+        const scope = time_limit.start(time_limit.shutdown_timeout_ms);
+        defer scope.end();
         for (self.processors) |p| p.shutdown();
     }
 
+    /// Export what is queued. `timeout_ms` limits all of it together; spans
+    /// that were not reached stay queued. Returns the first error of a
+    /// processor after all of them had their turn.
     pub fn forceFlush(self: *TracerProvider, timeout_ms: u64) !void {
-        for (self.processors) |p| try p.forceFlush(timeout_ms);
+        const scope = time_limit.start(timeout_ms);
+        defer scope.end();
+        var failure: ?anyerror = null;
+        for (self.processors) |p| p.forceFlush(time_limit.remainingMs(time_limit.current())) catch |err| {
+            failure = failure orelse err;
+        };
+        if (failure) |err| return err;
     }
 
     pub fn tracer(self: *TracerProvider, scope: trace_api.InstrumentationScope) trace_api.Tracer {

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 DevNW
 
 const std = @import("std");
+const sanitizer = @import("tools/sanitizer.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -9,7 +10,10 @@ pub fn build(b: *std.Build) void {
 
     const otel_profiles = b.option(bool, "otel_profiles", "Enable experimental OTLP profiles export") orelse false;
     const deprecated_span_events = b.option(bool, "deprecated_span_events", "Enable deprecated Span.addEvent shim bridged to logs") orelse false;
-    const tsan = b.option(bool, "tsan", "Enable ThreadSanitizer on test artifacts") orelse false;
+    const tsan = b.option(bool, "tsan", "Run the test programs with ThreadSanitizer (links libc)") orelse false;
+    if (tsan) if (sanitizer.problemWith(b.graph.host.result, target.result)) |problem| {
+        std.process.fatal("-Dtsan=true does not work for {s}: {s}", .{ target.result.zigTriple(b.allocator) catch @panic("OOM"), problem });
+    };
     const no_cli = b.option(bool, "no-cli", "Skip building the CLI executable (library-only build)") orelse false;
     const use_devnw_slog = b.option(bool, "otel_use_devnw_slog", "Route std.log bridge through DevNW slog") orelse false;
     const use_devnw_json = b.option(bool, "otel_use_devnw_json", "Route OTLP/JSON encoding through DevNW json") orelse false;
@@ -46,7 +50,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "use_devnw_pool", use_devnw_pool);
     opts.addOption(bool, "grpc_test_server", grpc_test_server);
     opts.addOption(bool, "otel_disabled", otel_disabled);
-    opts.addOption([]const u8, "version", "0.1.30");
+    opts.addOption([]const u8, "version", "0.1.33");
     opts.addOption([]const u8, "package_name", "otel");
     const build_options_module = opts.createModule();
 
@@ -203,7 +207,6 @@ pub fn build(b: *std.Build) void {
     // ------------------------------------------------------------------
     const unit_step = b.step("test", "Run unit tests");
     const unit_tests = b.addTest(.{ .root_module = otel_module });
-    if (tsan) unit_tests.root_module.sanitize_thread = true;
     unit_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
     // NEW-H-1 / GAP-SEC-M-2: shared manifest engine module.
@@ -274,6 +277,17 @@ pub fn build(b: *std.Build) void {
         // exporter dispatch, plus *Provider.initFromConfig helpers and
         // factory lifecycle (deinit frees backing allocations).
         "test/exporter_factory.zig",
+        // ENG-8138: resolved settings (sampler, resource, metric interval,
+        // code overrides) take effect in the providers' exported output.
+        "test/config_applied.zig",
+        // ENG-8138: precedence of code, YAML and environment.
+        "test/config_precedence.zig",
+        // ENG-8138: limits of forceFlush and shutdown.
+        "test/time_limits.zig",
+        // ENG-8277: one export at a time for each processor and reader.
+        "test/serial_export.zig",
+        // ENG-8138: lost telemetry is counted and reported.
+        "test/lost_telemetry.zig",
         // GAP-OBSERVABLE-INSTRUMENTS (#30): asynchronous Counter /
         // UpDownCounter / Gauge — callback registration, multi-callback
         // ordering, idempotent unregister, cumulative semantics.
@@ -300,7 +314,6 @@ pub fn build(b: *std.Build) void {
             },
         });
         const t = b.addTest(.{ .root_module = m });
-        if (tsan) t.root_module.sanitize_thread = true;
         unit_step.dependOn(&b.addRunArtifact(t).step);
         check_step.dependOn(&t.step);
     }
@@ -319,9 +332,96 @@ pub fn build(b: *std.Build) void {
             },
         });
         const t = b.addTest(.{ .root_module = manifest_test_module });
-        if (tsan) t.root_module.sanitize_thread = true;
         unit_step.dependOn(&b.addRunArtifact(t).step);
         check_step.dependOn(&t.step);
+    }
+
+    // ENG-8119: entry points that read the live process environment. Where
+    // the environment comes from depends on libc, so cover both variants.
+    for ([_]?bool{ null, true }) |link_libc| {
+        const m = b.createModule(.{
+            .root_source_file = b.path("test/config_environment.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = link_libc,
+            .imports = &.{
+                .{ .name = "otel", .module = otel_module },
+            },
+        });
+        const t = b.addTest(.{ .root_module = m });
+        const run = b.addRunArtifact(t);
+        clearOtelVariables(b, run);
+        run.setEnvironmentVariable("OTEL_SERVICE_NAME", "eng-8119-service");
+        run.setEnvironmentVariable("OTEL_RESOURCE_ATTRIBUTES", "service.name=ignored,deployment.environment=test");
+        run.setEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT", "http://env-collector.example.com:4318");
+        run.setEnvironmentVariable("OTEL_CONFIG_FILE", b.pathFromRoot("test/fixtures/otel_config.yaml"));
+        for ([_][]const u8{ "OTEL_TRACES_EXPORTER", "OTEL_METRICS_EXPORTER", "OTEL_LOGS_EXPORTER" }) |name| {
+            run.setEnvironmentVariable(name, "memory");
+        }
+        unit_step.dependOn(&run.step);
+        check_step.dependOn(&t.step);
+    }
+
+    // ENG-8142: system clock, sleep and ID seeding. The process test starts
+    // itself twice and fails when the IDs repeat.
+    for ([_]?bool{ null, true }) |link_libc| {
+        const imports = [_]std.Build.Module.Import{.{ .name = "otel", .module = otel_module }};
+        const t = b.addTest(.{
+            .name = if (link_libc == null) "platform-time" else "platform-time-libc",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/platform_time.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = link_libc,
+                .imports = &imports,
+            }),
+        });
+        const identity = b.addExecutable(.{
+            .name = if (link_libc == null) "process-identity" else "process-identity-libc",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/process_identity.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = link_libc,
+                .imports = &imports,
+            }),
+        });
+        // ENG-8165: `fork` and thread safety, which also differ with libc.
+        const uniqueness = b.addTest(.{
+            .name = if (link_libc == null) "id-uniqueness" else "id-uniqueness-libc",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/id_uniqueness.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = link_libc,
+                .imports = &imports,
+            }),
+        });
+        for ([_]*std.Build.Step.Compile{ t, identity, uniqueness }) |artifact| {
+            unit_step.dependOn(&b.addRunArtifact(artifact).step);
+            check_step.dependOn(&artifact.step);
+        }
+    }
+
+    // ENG-8119: a root module that replaces std's Io, see the file header.
+    {
+        const exe = b.addExecutable(.{
+            .name = "environment-custom-io",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/environment_custom_io.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "otel", .module = otel_module },
+                },
+            }),
+        });
+        const run = b.addRunArtifact(exe);
+        clearOtelVariables(b, run);
+        run.setEnvironmentVariable("OTEL_SERVICE_NAME", "eng-8119-service");
+        run.expectExitCode(0);
+        unit_step.dependOn(&run.step);
+        check_step.dependOn(&exe.step);
     }
 
     // gRPC loopback test — the test source compiles regardless of the
@@ -345,7 +445,6 @@ pub fn build(b: *std.Build) void {
         // the same flag) so the grpc-zig source files are owned by a
         // single module in the compilation.
         const t = b.addTest(.{ .root_module = grpc_test_module });
-        if (tsan) t.root_module.sanitize_thread = true;
         unit_step.dependOn(&b.addRunArtifact(t).step);
         check_step.dependOn(&t.step);
     }
@@ -544,7 +643,6 @@ pub fn build(b: *std.Build) void {
         },
     });
     const remote_test = b.addTest(.{ .root_module = remote_test_module });
-    if (tsan) remote_test.root_module.sanitize_thread = true;
     const remote_test_run = b.addRunArtifact(remote_test);
     // Always re-run — depends on env vars + the remote endpoint, never on cached state.
     remote_test_run.has_side_effects = true;
@@ -638,7 +736,6 @@ pub fn build(b: *std.Build) void {
     // standalone std-only module; testing it does not require any otel
     // imports, so the build step stays lightweight.
     const framework_test = b.addTest(.{ .root_module = framework_module });
-    if (tsan) framework_test.root_module.sanitize_thread = true;
     const framework_test_step = b.step("bench-framework-test", "Run benchmark framework unit tests");
     framework_test_step.dependOn(&b.addRunArtifact(framework_test).step);
 
@@ -651,7 +748,21 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const loopback_test = b.addTest(.{ .root_module = loopback_test_module });
-    if (tsan) loopback_test.root_module.sanitize_thread = true;
     const loopback_test_step = b.step("bench-loopback-test", "Run loopback HTTP discard server tests");
     loopback_test_step.dependOn(&b.addRunArtifact(loopback_test).step);
+
+    if (tsan) {
+        unit_step.dependOn(sanitizer.addGuard(b, target, optimize));
+        // Last, so that it finds every step.
+        sanitizer.enableForTests(b);
+    }
+}
+
+/// Keep the OTEL_* variables of whoever runs the build out of a test that
+/// reads the process environment.
+fn clearOtelVariables(b: *std.Build, run: *std.Build.Step.Run) void {
+    const inherited = b.allocator.dupe([]const u8, run.getEnvMap().keys()) catch @panic("OOM");
+    for (inherited) |name| {
+        if (std.mem.startsWith(u8, name, "OTEL_")) run.removeEnvironmentVariable(b.dupe(name));
+    }
 }

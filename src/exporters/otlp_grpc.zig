@@ -35,7 +35,7 @@ pub const OtlpGrpcExporter = struct {
     /// `OtlpHttpExporter.io` pattern so processor wiring is symmetric.
     io: ?std.Io = null,
     // fips-exempt: non-security — exporter-local ID/jitter PRNG; not a secret.
-    prng: std.Random.DefaultPrng,
+    prng: id_mod.Random,
     closed: bool = false,
     /// PR-9 (#143): parsed endpoint cached at `init`. The endpoint is
     /// immutable for the exporter's lifetime, so reparsing it on every
@@ -73,7 +73,7 @@ pub const OtlpGrpcExporter = struct {
             // GAP-SEC-L-5: seed jitter PRNG from CSPRNG so two
             // exporter instances don't share a backoff schedule.
             // fips-exempt: non-security — exporter PRNG (see field above).
-            .prng = std.Random.DefaultPrng.init(id_mod.csprngU64()),
+            .prng = id_mod.Random.initFromCsprng(),
             .parsed_endpoint = parsed,
         };
     }
@@ -183,14 +183,14 @@ fn expSpans(ctx: ?*anyopaque, items: []const exp.SpanData) anyerror!exp.SpanExpo
                 => {},
                 else => return err,
             }
-            if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+            if (!retry.shouldRetry(&self.prng)) return retry.failure();
             continue;
         };
         switch (status) {
             .ok => return .success,
             .partial_success => return error.PartialSuccess,
             .retryable => {
-                if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+                if (!retry.shouldRetry(&self.prng)) return retry.failure();
                 continue;
             },
             .fatal => return error.RetryExhausted,
@@ -232,14 +232,14 @@ fn expMetrics(ctx: ?*anyopaque, items: []const exp.MetricData) anyerror!exp.Span
                 => {},
                 else => return err,
             }
-            if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+            if (!retry.shouldRetry(&self.prng)) return retry.failure();
             continue;
         };
         switch (status) {
             .ok => return .success,
             .partial_success => return error.PartialSuccess,
             .retryable => {
-                if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+                if (!retry.shouldRetry(&self.prng)) return retry.failure();
                 continue;
             },
             .fatal => return error.RetryExhausted,
@@ -277,14 +277,14 @@ fn expLogs(ctx: ?*anyopaque, items: []const exp.LogData) anyerror!exp.SpanExport
                 => {},
                 else => return err,
             }
-            if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+            if (!retry.shouldRetry(&self.prng)) return retry.failure();
             continue;
         };
         switch (status) {
             .ok => return .success,
             .partial_success => return error.PartialSuccess,
             .retryable => {
-                if (!retry.shouldRetry(&self.prng)) return error.RetryExhausted;
+                if (!retry.shouldRetry(&self.prng)) return retry.failure();
                 continue;
             },
             .fatal => return error.RetryExhausted,
@@ -513,6 +513,7 @@ test "C-2: checkExportPreconditions allows http endpoint" {
     var exporter = try OtlpGrpcExporter.init(std.testing.allocator, .{
         .endpoint = "http://127.0.0.1:4317",
         .protocol = .grpc,
+        .allow_loopback = true,
     });
     defer exporter.deinit();
     try exporter.checkExportPreconditions();
@@ -522,6 +523,7 @@ test "C-3: checkExportPreconditions refuses non-empty headers" {
     var exporter = try OtlpGrpcExporter.init(std.testing.allocator, .{
         .endpoint = "http://127.0.0.1:4317",
         .protocol = .grpc,
+        .allow_loopback = true,
         .headers = "Authorization=Bearer x",
     });
     defer exporter.deinit();
@@ -538,6 +540,7 @@ test "expSpans returns UnsupportedTransport when flag off" {
     var exporter = try OtlpGrpcExporter.init(std.testing.allocator, .{
         .endpoint = "http://127.0.0.1:4317",
         .protocol = .grpc,
+        .allow_loopback = true,
     });
     defer exporter.deinit();
 

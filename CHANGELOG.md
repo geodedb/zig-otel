@@ -7,6 +7,237 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.33] - 2026-12-23
+
+### Added
+
+- `sdk.config.resolveWithEnvMap` and `sdk.resource.envMapDetector` take the
+  environment from the caller, for programs where the SDK cannot read it
+  itself (ENG-8119).
+- `sdk.config.SamplerKind` with `parentbased_always_off` and
+  `parentbased_traceidratio`, `Config.propagator_list`,
+  `Config.effectiveMetricReader`, `MetricProviderConfig.exporter_configured`
+  and `sdk.resource.fromSettings` (ENG-8138).
+- `Config.explicit` is a set of settings in code that win over the environment
+  and YAML although they equal their default (ENG-8138).
+- `MetricReaderConfig.interval_configured`, set when an export interval was
+  configured, and `PeriodicMetricReader.stack_size` for the reader's thread
+  (ENG-8138).
+- `OtlpHttpExporter.rejected_items` counts what the collector rejected in an
+  export that it accepted (`partial_success`). The export returns
+  `.partial_success`, and a warning at shutdown names the number (ENG-8138).
+- `failures` in `SimpleSpanProcessor` and `SimpleLogProcessor` counts failed
+  exports (ENG-8138).
+
+### Changed
+
+These settings used to be parsed and then ignored. Programs that set them,
+and build their providers with `initFromConfig`, will see a difference
+(ENG-8138). Programs that configure nothing export what they did before, with
+one more resource attribute, `service.name`.
+
+- The resource of every provider has a `service.name`. Without a configured
+  name it is `unknown_service`, as the specification requires. This includes
+  `sdk.resource.defaultResource` and providers built with `init`.
+- The configured sampler and its argument decide which spans are exported.
+  Before, every span was.
+- The service name and resource attributes are part of the resource of
+  traces, metrics and logs. `Config.service_name` is taken from `service.name`
+  in the resource attributes when nothing else sets it.
+- When a metrics exporter is configured, `MeterProvider.initFromConfig`
+  exports metrics at the configured interval from a thread of its own, and
+  once more on `deinit`. Before, it exported none. The allocator has to be
+  thread-safe. Programs that attached their own reader to
+  `config.default_exporter` should remove it to avoid exporting twice.
+- `OTEL_*_EXPORTER=otlp` sends over HTTP in builds with
+  `-Dotel_use_devnw_tls=true`. Before, exporters built from configuration
+  refused to send in every build. Exports are synchronous, so an unresponsive
+  collector can delay a log record, flush or `deinit` by up to
+  `OTEL_EXPORTER_OTLP_TIMEOUT` (default 10 seconds) per export.
+- OTLP/HTTP exports end after `OtlpConfig.timeout_ms`, also for exporters set
+  up in code. Attempts that follow a failure, and the pauses before them,
+  count towards it, and a custom transport is passed the time that is left.
+  The request runs on its own thread and on an `Io` of the SDK;
+  `OtlpHttpExporter.io` only enables sending. Single-threaded builds have no
+  time limit, and exporters built from configuration do not send there.
+- If the lookup of a host name outlasts the timeout, its thread stays until
+  the system gives up. With 16 of them, an exporter warns once and drops
+  telemetry until one ends. Other exporters are not affected.
+- `OtlpHttpExporter.deinit` now releases memory and has to be called.
+- `forceFlush(timeout_ms)` limits all exports of a provider together. When the
+  time is up it returns `error.ExportTimeout`, also in builds without
+  `-Dotel_use_devnw_pool`, and the spans it did not reach stay queued. A
+  timeout of 0 therefore exports nothing.
+- `forceFlush` returns the error of an export that failed. Before, it reported
+  success. The other batches, processors and readers still have their turn,
+  except that nothing more is sent after a timeout. The simple processors
+  return the latest error since the previous `forceFlush`, and log one warning
+  with the number of lost spans or log records at shutdown.
+- Shutting down a tracer provider takes up to 5 seconds, which includes an
+  export that is already running, on any thread. It does not try again after
+  an export that timed out. What is left is dropped and counted in
+  `BatchSpanProcessor.dropped`, and a warning names the number of spans. The
+  metric reader gives a running export 5 seconds, and then as much to its last
+  one. An exporter written by users has to observe the limit itself; shutdown
+  waits for it without a limit, because it still uses the spans.
+- `BatchSpanProcessor` returns `error.ShutdownInProgress` from a `forceFlush`
+  that comes while its shutdown is still exporting, also when that exports
+  its last batch (ENG-8204).
+- An OTLP export that gives up its retries because its time is over returns
+  `error.Timeout`. `error.RetryExhausted` is left for exports that used up
+  their attempts or were refused. As nothing more is sent after a timeout, a
+  very short `OTEL_EXPORTER_OTLP_TIMEOUT` can cost the whole queue at shutdown:
+  one 503 is enough if the pause before the retry does not fit into it.
+- `BatchSpanProcessor` drops spans that end after its shutdown. `dropped` also
+  counts the spans of failed exports.
+- An OTLP/HTTP export is tried again when the connection ends without an
+  answer, as the specification asks. The collector may then get it twice.
+  This includes a TLS connection that is cut within a record, but not one that
+  is cut during the handshake, which cannot be told from other failures there
+  (ENG-8204).
+- Of an OTLP/HTTP response, the SDK reads only the first 1024 bytes, or 64 KiB
+  of JSON, does not ask for compression and closes the connection. A response with a status but
+  an incomplete body or an unknown content encoding counts by its status.
+- The simple processors export one item at a time. Threads that end spans or
+  log wait for each other in order of arrival, within their time limit, or
+  for 5 seconds if they have none (`serial.turns.wait_ms`). The item is then
+  dropped and counted in `failures`. `forceFlush` waits for the exports that
+  began before it, and shutdown gives them up to 5 seconds (ENG-8277).
+- Taking turns has a price when several threads end spans at the same moment
+  and the exporter returns at once, because each turn wakes a thread. On a
+  heavily loaded machine with 32 processors, a `SimpleSpanProcessor` passed
+  about 25,000 to 90,000 spans per second from 4 or 16 threads, and 0.7 to 2.5
+  million from one. Without turns it had been 1.6 million from 4 threads and 3
+  million from 16, but with overlapping calls. Spinning before the wait did not
+  help. Use the `BatchSpanProcessor` in programs that end many spans
+  (ENG-8277).
+- An exporter must not wait for a thread that ends spans, logs or calls
+  `forceFlush` or `shutdown`: that thread waits for the exporter, until the
+  limits above, or in `shutdown` until the exporter returns (ENG-8277).
+- An exporter shared by two processors or readers is called by both at once and
+  has to synchronize itself; each of them takes turns only for its own calls
+  (ENG-8277).
+- `PeriodicMetricReader.forceFlush` returns `error.ReaderShutDown` after
+  `shutdown`. Before, it called the exporter that had been shut down
+  (ENG-8277).
+- Spans and log records that an exporter produces itself are not exported by
+  the simple processors, which count them in `serial.suppressed` and name the
+  number in a warning at shutdown. In a
+  `BatchSpanProcessor` they wait for the next export. `forceFlush` returns
+  `error.CalledByExporter` when an exporter calls it, and a shutdown called by
+  the exporter of the processor or metric reader is ignored with a warning
+  (ENG-8277).
+- `forceFlush` of a `BatchSpanProcessor` exports the spans that were queued
+  when it was called, not those added later. An exporter that ended a span in
+  each export kept it going until its limit (ENG-8277).
+- Every field of the `Config` passed to `resolve` that differs from its
+  default overrides the environment and YAML. Before, the metric and log
+  endpoints, protocol, headers, timeouts, batch settings, propagator and log
+  level were left out.
+- Resource attributes from code are merged by key into those of the
+  environment, instead of replacing them, and are not percent-decoded.
+- `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` with an `otlp` exporter logs a warning
+  that `http/protobuf` is sent.
+- A `sampler_arg` in YAML that is not a number fails with
+  `error.InvalidConfig`; quoted numbers are accepted.
+- An invalid `OTEL_TRACES_SAMPLER_ARG` is reported and ignored, as the
+  specification requires, instead of failing `resolve`.
+- `parentbased_always_off` and `parentbased_traceidratio` are no longer
+  treated as `parent_based` and `traceidratio`.
+
+### Fixed
+
+- `SimpleSpanProcessor` and `SimpleLogProcessor` called their exporter from
+  several threads at once, and so did a `PeriodicMetricReader` without a
+  running thread. An exporter that ended a span or logged called itself
+  without end, or waited for itself in a `BatchSpanProcessor` (ENG-8277).
+- `OtlpHttpExporter.exportSignal` leaked the body of the response unless its
+  allocator was an arena (ENG-8204).
+- `-Dtsan=true` now checks something in Debug builds on x86_64, where Zig's own
+  backend ignored it. It covers every test program, a program with a deliberate
+  race fails the run when the sanitizer is blind, and targets on which it
+  cannot work are refused (ENG-8173).
+- A collector that broke off or corrupted the body of its response crashed the
+  program in builds with `-Dotel_use_devnw_tls=true` (ENG-8138).
+- A `BatchSpanProcessor` could be freed while a thread that had just ended a
+  span was still in it (ENG-8138).
+- OTLP/HTTP waited for the body of a 204 response, took an interim response
+  such as 103 for the answer, and did not read an answer that came before the
+  request was complete (ENG-8138).
+- A `BatchSpanProcessor` of the caller could use the spans of its provider
+  after the provider was gone (ENG-8138).
+- Exporters built by `sdk.exporter_factory` copy the endpoint and headers.
+  Freeing the `Config` before the provider was a use after free (ENG-8138).
+- `OTEL_BSP_MAX_EXPORT_BATCH_SIZE=0` no longer hangs `forceFlush` (ENG-8138).
+- Building a provider no longer leaks when an allocation fails (ENG-8138).
+- `PeriodicMetricReader.start` can be repeated after it failed (ENG-8138).
+- `TracerProvider.deinit` no longer returns queued spans to a pool that was
+  already freed (ENG-8138).
+- Creating metric instruments while another thread collects is safe
+  (ENG-8138).
+- A propagator list in `OTEL_PROPAGATORS` is kept in `Config`; without the
+  environment map, `propagatorBundleFromConfig` fell back to the default pair
+  (ENG-8138).
+- The YAML loader behind `-Dotel_use_devnw_config=true` reads `service_name`,
+  `sampler` and `sampler_arg` like the built-in one (ENG-8138).
+- `sdk.config.resolve`, and with it `observability_init.Otel.init` in
+  consumers, compiles again on Linux and macOS, with and without libc. It
+  used `Environ.Block.global`, which Zig 0.16 has only on Windows and on WASI
+  without libc. Where the environment cannot be read it returns
+  `error.EnvironmentUnavailable` (ENG-8119).
+- `Context.withBaggage` takes `*const Baggage`, like `withBaggageRef`. The
+  version taking a value never compiled on Zig 0.16; it kept one copy per
+  thread, so a second call changed the first Context (ENG-8119).
+- `OTEL_*` variables set to an empty value count as unset. An empty
+  `OTEL_CONFIG_FILE` or endpoint made `sdk.config.resolve` fail, and an empty
+  exporter disabled export (ENG-8119).
+- `OTEL_RESOURCE_ATTRIBUTES` is percent-decoded. A malformed list, including
+  one with an entry without `=`, is reported and discarded as a whole
+  (ENG-8119).
+- Environment entries without a name or without `=` are skipped instead of
+  causing a panic (ENG-8119).
+- An `OTEL_CONFIG_FILE` of exactly 1 MiB, the documented limit, is accepted
+  (ENG-8119).
+- These public functions no longer compiled on Zig 0.16 and no test called
+  them: reading `OTEL_CONFIG_FILE`, `sdk.resource.envDetector`,
+  `instrumentation.runtime.refresh` and `Snapshot.capture`, and, on Windows, `sdk.resource.hostDetector` and the
+  stdout exporter without libc (ENG-8119).
+- `sdk.resource.envDetector` gives `OTEL_SERVICE_NAME` precedence over
+  `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, as the spec requires.
+- `sdk.resource.processDetector` reports the process ID through libc on macOS
+  and the Windows API on Windows instead of issuing a Linux system call.
+- `sdk.trace.TraceIdRatio.init(1.0)` no longer panics.
+- The `test` blocks inside `src/` below the first namespace level now run as
+  part of `zig build test`, and every public declaration is compiled there.
+- `otel.version` and `telemetry.sdk.version` report the package version; they
+  had stayed at 0.1.30.
+- On Windows, timestamps are no longer 0, the wait between export retries
+  really happens, and trace and span IDs no longer repeat between processes.
+  Programs there now import `bcrypt.dll` for `BCryptGenRandom`. C programs that
+  link a Zig static library built with this package must add `-lbcrypt`, or
+  fail with "undefined symbol: BCryptGenRandom" (ENG-8142).
+- Timestamps are no longer 0 on the BSDs and visionOS, nor on WASI, where
+  waits and ID seeds now work too. Systems without a clock or random source,
+  such as freestanding and UEFI, need their own `Clock` and `IdGenerator`
+  (ENG-8142).
+- If the system random source fails, ID seeds mix the time, process ID, a
+  stack address and a counter, and a warning is logged once. Before, the
+  process ID was never included, and on Linux with libc a failed `getrandom`
+  passed for success, leaving the seed undefined (ENG-8142).
+- Threads that share a tracer provider no longer create duplicate trace and
+  span IDs, and exporters that share a backoff generator no longer race on it.
+  `internal.id.Random` now mixes an atomic counter (one behind a lock on
+  32-bit systems) instead of advancing `std.Random.DefaultPrng`. So
+  `Random.init(seed)` stays reproducible but gives other IDs than before, the
+  field `Random.prng` is gone, and the field `prng` of `OtlpHttpExporter` and
+  `OtlpGrpcExporter` is an `internal.id.Random`; its `random()` still returns
+  a `std.Random` (ENG-8165).
+- Parent and child no longer create the same IDs after `fork` on Linux, macOS
+  and the BSDs. Restored snapshots of a virtual machine and Cygwin's `fork` on
+  Windows still repeat them. So does, on macOS and the BSDs, a process that
+  gets the process ID of an ancestor again when no process between the two
+  created an ID (ENG-8165).
+
 ## [0.1.32] - 2026-12-21
 
 ### Changed

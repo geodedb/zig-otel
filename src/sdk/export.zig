@@ -8,12 +8,12 @@
 // lifecycles; exporters only encode and ship a single batch.
 
 const std = @import("std");
+const time_limit = @import("../internal/time_limit.zig");
 const trace_api = @import("../api/trace.zig");
 const metrics_api = @import("../api/metrics.zig");
 const logs_api = @import("../api/logs.zig");
 const attrs_mod = @import("../internal/attributes.zig");
 const Resource = @import("resource.zig").Resource;
-const clock_mod = @import("../internal/clock.zig");
 const build_options = @import("build_options");
 
 // Comptime-conditional thread-pool import. Mirrors the slog/metrics
@@ -22,6 +22,12 @@ const build_options = @import("build_options");
 // dead-code-eliminated.
 const tp = if (build_options.use_devnw_pool) @import("thread_pool") else struct {};
 const internal_sync = @import("../internal/sync.zig");
+const serial_export = @import("serial_export.zig");
+const TurnLock = @import("../internal/turn_lock.zig").TurnLock;
+pub const SerialExport = serial_export.SerialExport;
+pub const ExportFailures = serial_export.ExportFailures;
+
+const log = std.log.scoped(.otel);
 
 // ---------------------------------------------------------------- Span export
 
@@ -46,6 +52,10 @@ pub const SpanData = struct {
 
 pub const SpanExportResult = enum { success, partial_success, failure };
 
+/// `exportFn` is never called on two threads at once by one processor. Do not
+/// share an exporter between processors unless it has a lock of its own.
+/// Spans and log records that it ends or emits itself are not exported by
+/// simple processors, and wait in the queue of batch processors.
 pub const SpanExporter = struct {
     ctx: ?*anyopaque,
     exportFn: *const fn (?*anyopaque, []const SpanData) anyerror!SpanExportResult,
@@ -84,12 +94,14 @@ pub const SpanProcessor = struct {
     }
 };
 
-/// Synchronous span processor — calls the exporter inline on `onEnd`.
-/// Suitable for tests, the in-memory exporter, and short-lived CLIs.
+/// Synchronous span processor — calls the exporter inline on `onEnd`, one
+/// span at a time: threads that end spans wait for each other. Suitable for tests, the in-memory exporter, and short-lived CLIs.
 pub const SimpleSpanProcessor = struct {
     allocator: std.mem.Allocator,
     exporter: SpanExporter,
     resource_ref: *const Resource,
+    failures: ExportFailures = .{},
+    serial: SerialExport = .{},
 
     pub fn init(allocator: std.mem.Allocator, exporter: SpanExporter, resource_ref: *const Resource) SimpleSpanProcessor {
         return .{ .allocator = allocator, .exporter = exporter, .resource_ref = resource_ref };
@@ -103,6 +115,8 @@ pub const SimpleSpanProcessor = struct {
 fn simpleOnEnd(ctx: ?*anyopaque, span: *trace_api.SpanState) void {
     const self: *SimpleSpanProcessor = @ptrCast(@alignCast(ctx.?));
     defer span.recycle();
+    const turn = self.serial.beginExport(&self.failures) orelse return;
+    defer turn.end();
     const data: SpanData = .{
         .name = span.name,
         .span_context = span.sc,
@@ -119,16 +133,17 @@ fn simpleOnEnd(ctx: ?*anyopaque, span: *trace_api.SpanState) void {
         .resource = self.resource_ref,
         .dropped_attributes_count = span.attributes.dropped,
     };
-    _ = self.exporter.exportSpans(&[_]SpanData{data}) catch {};
+    self.failures.check(self.exporter.exportSpans(&[_]SpanData{data}));
 }
 
 fn simpleForceFlush(ctx: ?*anyopaque, timeout_ms: u64) anyerror!void {
     const self: *SimpleSpanProcessor = @ptrCast(@alignCast(ctx.?));
-    try self.exporter.forceFlush(timeout_ms);
+    return self.serial.flush(&self.failures, self.exporter, timeout_ms);
 }
 
 fn simpleShutdown(ctx: ?*anyopaque) void {
     const self: *SimpleSpanProcessor = @ptrCast(@alignCast(ctx.?));
+    if (!self.serial.close(&self.failures, "spans")) return;
     self.exporter.shutdown();
 }
 
@@ -191,9 +206,8 @@ pub const BatchSpanProcessor = struct {
     resource_ref: *const Resource,
     options: BatchSpanProcessorOptions,
     queue: std.ArrayList(*trace_api.SpanState),
-    /// Guards `queue` + `dropped` when the async worker is enabled.
-    /// Becomes a zero-cost no-op stub when the pool flag is off (only
-    /// the producer thread touches the queue in that mode).
+    /// Guards `queue` and the state below that names it. Never held while
+    /// exporting.
     mutex: QueueMutex = .{},
     /// Serializes exporter invocations across drain tasks. Many
     /// downstream `SpanExporter` impls (the in-memory recorder, the
@@ -202,18 +216,49 @@ pub const BatchSpanProcessor = struct {
     /// export call — concurrent exports would also break per-attempt
     /// retry accounting. The mutex is uncontended in single-worker
     /// configurations and only guards the cross-thread fan-out case.
-    export_mutex: QueueMutex = .{},
-    /// In-flight drain tasks. Incremented on submit, decremented at the
-    /// tail of every worker drain. `forceFlush` waits on `flush_cond`
-    /// (signaled by every drain completion) until both this counter and
-    /// the queue reach zero, bounded by the timeout.
-    pending_tasks: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    export_mutex: TurnLock = .{},
+    /// Tasks submitted to the pool that have not ended. `forceFlush` waits
+    /// on `flush_cond` until both this and the queue are empty. Guarded by
+    /// `mutex`.
+    pending_tasks: u32 = 0,
     /// Broadcast by every worker as it decrements `pending_tasks`.
     /// Replaces the F-3 busy-poll: `batchForceFlush` waits on this
     /// against the remaining timeout budget instead of sleeping
     /// 200µs and re-checking.
     flush_cond: FlushCond = .{},
+    /// Spans that were not exported: the queue was full, their export failed,
+    /// or shutdown did not get to them. Guarded by `mutex`.
     dropped: u32 = 0,
+    /// Threads of others that are in `onEnd` or `forceFlush`, from their first
+    /// access to the processor to their last. `deinit` waits for them.
+    visitors: std.atomic.Value(u32) = .init(0),
+    /// Those of them that shutdown has to wait for, because they may export:
+    /// their span was accepted, or they flush. None is added once `stopping`
+    /// is set, so the wait ends however many spans still end. Guarded by
+    /// `mutex`.
+    exporting: u32 = 0,
+    /// Set when shutdown begins: spans that end from now on are dropped.
+    /// Guarded by `mutex`.
+    stopping: bool = false,
+    /// Set when shutdown has exported or dropped everything. Until then its
+    /// last batch may still fail. Guarded by `mutex`.
+    finished: bool = false,
+    /// The last export timed out. After shutdown began, the remaining spans
+    /// are then dropped instead of waiting for the collector again. Guarded
+    /// by `mutex`.
+    timed_out: bool = false,
+    /// Spans that were ever taken from the queue to be exported, and those of
+    /// them whose export has ended. Both in the order of the queue, so they
+    /// tell `forceFlush` when the ones it found there are done. Both guarded
+    /// by `mutex`.
+    taken: u64 = 0,
+    done: u64 = 0,
+    /// `forceFlush` compares this to learn of failures on other threads, and
+    /// returns the latest error. Both guarded by `mutex`.
+    failed_exports: u64 = 0,
+    last_export_error: anyerror = error.ExportFailed,
+    /// The limit of every export, on whichever thread. Shutdown sets it.
+    deadline: time_limit.Deadline = .{},
     /// Active iff `build_options.use_devnw_pool` *and*
     /// `options.async_workers > 0`. Owned and torn down by `deinit`.
     pool: PoolHandle = null,
@@ -221,7 +266,7 @@ pub const BatchSpanProcessor = struct {
     /// `use_devnw_pool && async_workers > 0 && schedule_delay_ms > 0`;
     /// joined in `deinit`. See ADR-0002.
     timer_thread: ?std.Thread = null,
-    /// Latched true by `deinit` to signal the timer thread to exit.
+    /// Latched true by shutdown to signal the timer thread to exit.
     shutdown_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Pair used to interrupt the timer's `timedWait` on shutdown so
     /// `deinit` doesn't wait for the next tick.
@@ -269,9 +314,13 @@ pub const BatchSpanProcessor = struct {
 
     fn timerLoop(self: *BatchSpanProcessor) void {
         if (!build_options.use_devnw_pool) return;
+        const scope = time_limit.follow(&self.deadline);
+        defer scope.end();
         const delay_ns: u64 = self.options.schedule_delay_ms * std.time.ns_per_ms;
         while (!self.shutdown_requested.load(.acquire)) {
             self.shutdown_mu.lock();
+            // Again under the mutex, or the wake-up could come in between.
+            if (self.shutdown_requested.load(.acquire)) return self.shutdown_mu.unlock();
             // timedWait may return early via spurious wakeup or a
             // shutdown broadcast. The shutdown flag check on every
             // outer-loop iteration handles both.
@@ -291,35 +340,104 @@ pub const BatchSpanProcessor = struct {
         }
     }
 
+    /// Call `shutdown` before, or what is still queued is dropped. A processor
+    /// of a `TracerProvider` has to outlive it.
+    ///
+    /// Waits for every thread that is in the processor. One that enters only
+    /// afterwards cannot be noticed: the caller has to make sure that no more
+    /// spans end. Like shutdown, it must not be called by an exporter, and
+    /// takes as long as one that ignores the time limit.
     pub fn deinit(self: *BatchSpanProcessor) void {
-        // Stop the timer first: set the shutdown flag, wake the
-        // sleeping timer, and join. Order matters — the timer can
-        // call `submitDrain` on the pool, so it must exit before
-        // we tear the pool down.
-        if (build_options.use_devnw_pool) {
-            if (self.timer_thread) |t| {
-                self.shutdown_requested.store(true, .release);
-                self.shutdown_mu.lock();
-                self.shutdown_cond.broadcast();
-                self.shutdown_mu.unlock();
-                t.join();
-                self.timer_thread = null;
-            }
-        }
-        // Tear down the pool next so no in-flight drain task can race
-        // with the queue cleanup below. `.drain` waits for queued and
-        // executing tasks; the timeout is a safety net.
+        _ = self.beginShutdown();
+        self.endExports();
+        // Also for the threads whose span was dropped.
+        while (self.visitors.load(.acquire) > 0) pause();
         if (build_options.use_devnw_pool) {
             if (self.pool) |pool| {
-                pool.shutdown(.drain, 5_000_000_000) catch {};
                 pool.deinit();
                 self.allocator.destroy(pool);
                 self.pool = null;
             }
         }
-        for (self.queue.items) |s| s.recycle();
         self.queue.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    /// Accept no more spans, and bring forward the end of running exports.
+    /// False if this happened before.
+    fn beginShutdown(self: *BatchSpanProcessor) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.stopping) return false;
+        self.stopping = true;
+        // What happened earlier says nothing about the collector now.
+        self.timed_out = false;
+        self.deadline.shorten(time_limit.earliest(time_limit.current(), time_limit.after(time_limit.shutdown_timeout_ms)));
+        return true;
+    }
+
+    /// End the timer and the workers, wait for the other threads that may
+    /// export and drop what is left. Afterwards no thread uses the exporter or
+    /// a span that the processor accepted.
+    ///
+    /// The threads finish soon after `deadline`, unless an exporter ignores
+    /// the time limit. The wait then goes on for as long as that takes.
+    /// Giving up would not be safe even if the processor were never freed,
+    /// because the caller frees the exporter, and the provider the spans.
+    fn endExports(self: *BatchSpanProcessor) void {
+        self.stopWorkers();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.exporting > 0) {
+            self.mutex.unlock();
+            defer self.mutex.lock();
+            pause();
+        }
+        self.dropQueued();
+        self.finished = true;
+    }
+
+    fn pause() void {
+        std.Io.sleep(internal_sync.io(), .fromMilliseconds(1), .awake) catch {};
+    }
+
+    fn exportingEnded(self: *BatchSpanProcessor) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.exporting -= 1;
+    }
+
+    fn enter(self: *BatchSpanProcessor) void {
+        _ = self.visitors.fetchAdd(1, .acquire);
+    }
+
+    /// Nothing of the processor may be used after this, not even a mutex.
+    fn leave(self: *BatchSpanProcessor) void {
+        _ = self.visitors.fetchSub(1, .release);
+    }
+
+    /// The pool itself stays until `deinit`, because threads that end spans
+    /// may still try to submit to it.
+    fn stopWorkers(self: *BatchSpanProcessor) void {
+        if (!build_options.use_devnw_pool) return;
+        // The timer first, because it submits to the pool.
+        if (self.timer_thread) |t| {
+            self.shutdown_requested.store(true, .release);
+            self.shutdown_mu.lock();
+            self.shutdown_cond.broadcast();
+            self.shutdown_mu.unlock();
+            t.join();
+            self.timer_thread = null;
+        }
+        // Runs what was submitted. Without a timeout this cannot fail.
+        if (self.pool) |pool| pool.shutdown(.drain, null) catch unreachable;
+    }
+
+    /// Caller must hold `mutex`.
+    fn dropQueued(self: *BatchSpanProcessor) void {
+        for (self.queue.items) |s| s.recycle();
+        self.dropped +|= @intCast(self.queue.items.len);
+        self.queue.clearRetainingCapacity();
     }
 
     pub fn processor(self: *BatchSpanProcessor) SpanProcessor {
@@ -336,19 +454,81 @@ pub const BatchSpanProcessor = struct {
         const rem = self.queue.items.len - n;
         std.mem.copyForwards(*trace_api.SpanState, self.queue.items[0..rem], self.queue.items[n..]);
         self.queue.shrinkRetainingCapacity(rem);
+        self.taken += n;
         return out;
     }
 
-    fn exportBatch(self: *BatchSpanProcessor, batch: []*trace_api.SpanState) void {
-        defer self.allocator.free(batch);
-        if (batch.len == 0) return;
-        const datas = self.allocator.alloc(SpanData, batch.len) catch {
-            for (batch) |s| s.recycle();
-            return;
-        };
+    /// Export one batch on the calling thread.
+    fn exportNext(self: *BatchSpanProcessor) void {
+        // The exporter ended a span itself, and cannot be called by itself.
+        // The next span or flush exports it.
+        if (serial_export.insideExporter()) return;
+        const scope = time_limit.follow(&self.deadline);
+        defer scope.end();
+        // Serialize the exporter call so two threads can't simultaneously
+        // use a non-thread-safe `SpanExporter` (the in-memory recorder,
+        // OTLP/HTTP, etc.).
+        if (!self.export_mutex.lockInTime()) return;
+        defer self.export_mutex.unlock();
+        _ = self.exportNextLocked();
+    }
+
+    /// Take a batch from the queue and export it. False if there was none.
+    /// Caller must hold `export_mutex`, but not `mutex`.
+    fn exportNextLocked(self: *BatchSpanProcessor) bool {
+        const batch = self.takeBatch() orelse return false;
+        defer self.release(batch);
+        defer self.exportEnded();
+        if (self.givesUp()) {
+            self.recordFailure(error.Timeout, batch.len);
+        } else if (self.send(batch)) {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.timed_out = false;
+        } else |err| self.recordFailure(err, batch.len);
+        return true;
+    }
+
+    fn takeBatch(self: *BatchSpanProcessor) ?[]*trace_api.SpanState {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const batch = self.drainLocked() catch return null;
+        return if (batch.len == 0) null else batch;
+    }
+
+    /// Only one batch at a time is being exported.
+    fn exportEnded(self: *BatchSpanProcessor) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.done = self.taken;
+    }
+
+    /// Give the spans of `batch` back to their provider.
+    fn release(self: *BatchSpanProcessor, batch: []*trace_api.SpanState) void {
+        for (batch) |s| s.recycle();
+        self.allocator.free(batch);
+    }
+
+    fn givesUp(self: *BatchSpanProcessor) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.stopping and self.timed_out;
+    }
+
+    fn recordFailure(self: *BatchSpanProcessor, err: anyerror, count: usize) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.timed_out = err == error.Timeout;
+        self.failed_exports += 1;
+        self.last_export_error = if (self.timed_out) error.ExportTimeout else err;
+        self.dropped +|= @intCast(count);
+    }
+
+    fn send(self: *BatchSpanProcessor, batch: []*trace_api.SpanState) !void {
+        const datas = try self.allocator.alloc(SpanData, batch.len);
         defer self.allocator.free(datas);
-        for (batch, 0..) |span, i| {
-            datas[i] = .{
+        for (batch, datas) |span, *data| {
+            data.* = .{
                 .name = span.name,
                 .span_context = span.sc,
                 .parent_span_id = span.parent_span_id,
@@ -365,15 +545,10 @@ pub const BatchSpanProcessor = struct {
                 .dropped_attributes_count = span.attributes.dropped,
             };
         }
-        // Serialize the exporter call so two worker threads can't
-        // simultaneously mutate a non-thread-safe `SpanExporter` (the
-        // in-memory recorder, OTLP/HTTP, etc.). The lock is a no-op
-        // when the pool flag is off — the producer thread is the only
-        // caller in that mode.
-        self.export_mutex.lock();
-        _ = self.exporter.exportSpans(datas) catch {};
-        self.export_mutex.unlock();
-        for (batch) |s| s.recycle();
+        const exporter = serial_export.Inside.begin();
+        defer exporter.end();
+        const result = try self.exporter.exportSpans(datas);
+        if (result == .failure) return error.ExportFailed;
     }
 };
 
@@ -383,71 +558,68 @@ pub const BatchSpanProcessor = struct {
 /// (Zig 0.16's lazy evaluation of comptime-conditional branches keeps
 /// the typed pool API out of the no-pool build graph).
 const async_pool = if (build_options.use_devnw_pool) struct {
-    /// Decrement the pending-tasks counter and wake any thread blocked
-    /// in `batchForceFlush`. The `acq_rel` ordering on `fetchSub`
-    /// publishes the worker's writes (queue mutations) to the waiter
-    /// before the broadcast lets it observe the updated counter.
+    /// Count a task as ended and wake the threads in `batchForceFlush`.
     fn drainCompleted(self: *BatchSpanProcessor) void {
-        _ = self.pending_tasks.fetchSub(1, .acq_rel);
+        // Under the mutex, or a waiter that has just checked the counter and
+        // is about to sleep would miss the wake-up.
+        self.mutex.lock();
+        self.pending_tasks -= 1;
+        self.mutex.unlock();
         self.flush_cond.broadcast();
     }
 
     fn drainTask(ctx: *anyopaque, _: *tp.TaskContext) void {
         const self: *BatchSpanProcessor = @ptrCast(@alignCast(ctx));
-        self.mutex.lock();
-        const batch = self.drainLocked() catch {
-            self.mutex.unlock();
-            drainCompleted(self);
-            return;
-        };
-        self.mutex.unlock();
-        self.exportBatch(batch);
-        drainCompleted(self);
+        defer drainCompleted(self);
+        self.exportNext();
     }
 
-    /// Submit a drain task. The pending-counter bump and decrement are
-    /// always paired: bump here on the producer side, decrement at the
-    /// tail of `drainTask` (or in the inline-fallback branch when
-    /// `submit` fails). Both decrement paths route through
-    /// `drainCompleted` so the flush waiter is always woken.
+    /// Submit a task for each batch up to span number `last`, and sleep until
+    /// that is done or `error.ExportTimeout` is due.
+    fn drainQueue(self: *BatchSpanProcessor, last: u64, failures_before: u64) error{ExportTimeout}!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (true) {
+            if (timedOutSince(self, failures_before)) return error.ExportTimeout;
+            if (self.done >= last) return;
+            const queued = last -| self.taken;
+            const limit = time_limit.current();
+            if (time_limit.hasPassed(limit)) return error.ExportTimeout;
+
+            // One task per batch. More would fill the pool's queue while
+            // the exporter waits, and then block this thread.
+            if (queued > self.pending_tasks * self.options.max_export_batch_size) {
+                self.mutex.unlock();
+                defer self.mutex.lock();
+                submitDrain(self);
+                continue;
+            }
+            self.flush_cond.timedWait(&self.mutex, time_limit.remainingNs(time_limit.nextCheck(limit))) catch {};
+        }
+    }
+
+    /// Submit a drain task. `drainCompleted` follows in any case.
     fn submitDrain(self: *BatchSpanProcessor) void {
         const pool = self.pool orelse return;
-        _ = self.pending_tasks.fetchAdd(1, .acq_rel);
+        self.mutex.lock();
+        self.pending_tasks += 1;
+        self.mutex.unlock();
         _ = pool.submit(drainTask, @ptrCast(self), .{}) catch {
             // Inline-drain fallback so the bounded queue can't grow
-            // unbounded if the pool's queue is full or the descriptor
-            // pool is exhausted.
-            self.mutex.lock();
-            const batch = self.drainLocked() catch {
-                self.mutex.unlock();
-                drainCompleted(self);
-                return;
-            };
-            self.mutex.unlock();
-            self.exportBatch(batch);
-            drainCompleted(self);
+            // unbounded if the pool's queue is full, the descriptor
+            // pool is exhausted, or the pool is shut down.
+            defer drainCompleted(self);
+            self.exportNext();
         };
     }
 } else struct {};
 
 fn batchOnEnd(ctx: ?*anyopaque, span: *trace_api.SpanState) void {
     const self: *BatchSpanProcessor = @ptrCast(@alignCast(ctx.?));
-    self.mutex.lock();
-    if (self.queue.items.len >= self.options.max_queue_size) {
-        self.dropped +%= 1;
-        self.mutex.unlock();
-        span.recycle();
-        return;
-    }
-    self.queue.append(self.allocator, span) catch {
-        self.dropped +%= 1;
-        self.mutex.unlock();
-        span.recycle();
-        return;
-    };
-    const should_flush = self.queue.items.len >= self.options.max_export_batch_size;
-    self.mutex.unlock();
-
+    self.enter();
+    defer self.leave();
+    const should_flush = enqueue(self, span) orelse return span.recycle();
+    defer self.exportingEnded();
     if (!should_flush) return;
 
     if (build_options.use_devnw_pool) {
@@ -456,87 +628,106 @@ fn batchOnEnd(ctx: ?*anyopaque, span: *trace_api.SpanState) void {
             return;
         }
     }
-
-    // Synchronous drain path.
-    self.mutex.lock();
-    const batch = self.drainLocked() catch {
-        self.mutex.unlock();
-        return;
-    };
-    self.mutex.unlock();
-    self.exportBatch(batch);
+    self.exportNext();
 }
 
+/// Whether the queue now holds a batch, or null if the span is dropped.
+/// Otherwise `exportingEnded` has to follow.
+fn enqueue(self: *BatchSpanProcessor, span: *trace_api.SpanState) ?bool {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    if (!self.stopping and self.queue.items.len < self.options.max_queue_size) {
+        if (self.queue.append(self.allocator, span)) {
+            self.exporting += 1;
+            return self.queue.items.len >= self.options.max_export_batch_size;
+        } else |_| {}
+    }
+    self.dropped +|= 1;
+    return null;
+}
+
+/// Export what is queued now, but not what is added later, which may never
+/// end: an exporter can end a span in each export. When the collector does
+/// not answer or the time is up, the spans that were not tried stay queued.
+/// Any other failure drops its batch, and is returned after the remaining ones
+/// were exported.
+///
+/// Once shutdown has begun, which exports the queue itself, this does nothing.
+/// It returns `error.ShutdownInProgress` until that has ended, and nothing
+/// about what was lost: shutdown logs that.
 fn batchForceFlush(ctx: ?*anyopaque, timeout_ms: u64) anyerror!void {
     const self: *BatchSpanProcessor = @ptrCast(@alignCast(ctx.?));
-
-    if (build_options.use_devnw_pool) {
-        if (self.pool != null) {
-            // Drain whatever is queued by submitting tasks, then sleep
-            // on `flush_cond` until both the queue and the in-flight
-            // task counter reach zero. Workers broadcast the cond at
-            // the tail of every drain (see `drainCompleted`), so this
-            // wakes within one futex round-trip of completion rather
-            // than the legacy 200µs poll floor (F-3). Inner
-            // `pool.submit` uses `.block` backpressure so submission
-            // itself doesn't spin.
-            const deadline_ns: i128 = @as(i128, timeout_ms) * std.time.ns_per_ms;
-            const start: i128 = tp.clock.nanoTimestamp();
-
-            self.mutex.lock();
-            while (true) {
-                const remaining_in_queue = self.queue.items.len;
-                const pending = self.pending_tasks.load(.acquire);
-                if (remaining_in_queue == 0 and pending == 0) break;
-
-                if (remaining_in_queue > 0) {
-                    // Submit drain off-lock — `submitDrain` reacquires
-                    // `self.mutex` internally on the inline-fallback
-                    // path, which would deadlock if we still held it.
-                    self.mutex.unlock();
-                    async_pool.submitDrain(self);
-                    self.mutex.lock();
-                    continue;
-                }
-
-                const elapsed: i128 = tp.clock.nanoTimestamp() - start;
-                const remaining_ns: i128 = deadline_ns - elapsed;
-                if (remaining_ns <= 0) {
-                    self.mutex.unlock();
-                    return error.ExportTimeout;
-                }
-                self.flush_cond.timedWait(&self.mutex, @intCast(remaining_ns)) catch |e| {
-                    self.mutex.unlock();
-                    switch (e) {
-                        error.Timeout => return error.ExportTimeout,
-                    }
-                };
-            }
-            self.mutex.unlock();
-            try self.exporter.forceFlush(timeout_ms);
-            return;
-        }
-    }
-
-    // Synchronous-drain path.
-    self.mutex.lock();
-    while (self.queue.items.len > 0) {
-        const batch = self.drainLocked() catch {
-            self.mutex.unlock();
-            return error.ExportTimeout;
-        };
-        self.mutex.unlock();
-        self.exportBatch(batch);
+    if (serial_export.insideExporter()) return error.CalledByExporter;
+    self.enter();
+    defer self.leave();
+    {
         self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.stopping) return if (self.finished) {} else error.ShutdownInProgress;
+        self.exporting += 1;
     }
+    defer self.exportingEnded();
+    return flush(self, timeout_ms);
+}
+
+fn flush(self: *BatchSpanProcessor, timeout_ms: u64) anyerror!void {
+    const outer = time_limit.start(timeout_ms);
+    defer outer.end();
+    const scope = time_limit.follow(&self.deadline);
+    defer scope.end();
+
+    self.mutex.lock();
+    const failures_before = self.failed_exports;
+    const last = self.taken + self.queue.items.len;
     self.mutex.unlock();
-    try self.exporter.forceFlush(timeout_ms);
+    try exportQueue(self, last, failures_before);
+    const flushed = self.exporter.forceFlush(time_limit.remainingMs(time_limit.current()));
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    if (self.failed_exports != failures_before) return self.last_export_error;
+    return flushed;
+}
+
+/// Caller must hold `mutex`.
+fn timedOutSince(self: *BatchSpanProcessor, failures_before: u64) bool {
+    return self.failed_exports != failures_before and self.timed_out;
+}
+
+/// Export up to span number `last`, counted like `taken`.
+fn exportQueue(self: *BatchSpanProcessor, last: u64, failures_before: u64) error{ExportTimeout}!void {
+    if (build_options.use_devnw_pool) {
+        if (self.pool != null) return async_pool.drainQueue(self, last, failures_before);
+    }
+    // Also waits for an export that is running on another thread.
+    if (!self.export_mutex.lockInTime()) return error.ExportTimeout;
+    defer self.export_mutex.unlock();
+    while (true) {
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (timedOutSince(self, failures_before)) return error.ExportTimeout;
+            if (self.done >= last) return;
+        }
+        if (time_limit.hasPassed(time_limit.current())) return error.ExportTimeout;
+        // Without memory for a batch, the queue does not shrink.
+        if (!self.exportNextLocked()) return error.ExportTimeout;
+    }
 }
 
 fn batchShutdown(ctx: ?*anyopaque) void {
     const self: *BatchSpanProcessor = @ptrCast(@alignCast(ctx.?));
-    // Best-effort flush; ignore timeout errors — shutdown is final.
-    batchForceFlush(ctx, 5_000) catch {};
+    if (serial_export.calledByOwnExporter(&self.export_mutex, "spans")) return;
+    if (!self.beginShutdown()) return;
+    self.mutex.lock();
+    const dropped_before = self.dropped;
+    self.mutex.unlock();
+    // What cannot be exported any more is counted below.
+    flush(self, time_limit.shutdown_timeout_ms) catch {};
+    self.endExports();
+    self.mutex.lock();
+    const dropped = self.dropped - dropped_before;
+    self.mutex.unlock();
+    if (dropped > 0) log.warn("spans not exported before shutdown: {d}", .{dropped});
     self.exporter.shutdown();
 }
 
@@ -654,9 +845,10 @@ pub const RetryPolicy = struct {
 };
 
 /// Returns the next backoff delay in nanoseconds, applying full jitter.
-/// `attempt` starts at 0.
+/// `attempt` starts at 0. `prng` points to anything with a `random()` method,
+/// such as `std.Random.DefaultPrng` or the thread-safe generator in `id.zig`.
 // fips-exempt: non-security — full-jitter retry backoff randomness; not a secret.
-pub fn nextBackoff(policy: RetryPolicy, attempt: u32, prng: *std.Random.DefaultPrng) u64 {
+pub fn nextBackoff(policy: RetryPolicy, attempt: u32, prng: anytype) u64 {
     var delay_ms = policy.initial_backoff_ms;
     var i: u32 = 0;
     while (i < attempt) : (i += 1) {
@@ -676,20 +868,29 @@ pub const RetryState = struct {
     elapsed_ms: u64 = 0,
     policy: RetryPolicy = .{},
     max_attempts: u32 = 5,
+    /// Whether `shouldRetry` gave up only because the time limit of the
+    /// calling thread was too close.
+    out_of_time: bool = false,
 
     /// Increment the attempt counter, compute backoff, and sleep the
     /// calling thread for that backoff. Returns `true` when the caller
     /// should continue the retry loop, `false` when the budget is
-    /// exhausted (in which case the caller should return
-    /// `error.RetryExhausted`). Does not sleep on the exhaustion path.
+    /// exhausted (in which case the caller should return the error of
+    /// `failure`). Does not sleep on the exhaustion path, nor
+    /// when the backoff would use up the time limit of the calling thread.
     // fips-exempt: non-security — retry-backoff jitter (see nextBackoff).
-    pub fn shouldRetry(self: *RetryState, prng: *std.Random.DefaultPrng) bool {
+    pub fn shouldRetry(self: *RetryState, prng: anytype) bool {
         self.attempt += 1;
         const backoff_ns = nextBackoff(self.policy, self.attempt, prng);
         self.elapsed_ms += backoff_ns / std.time.ns_per_ms;
         if (self.attempt >= self.max_attempts or self.elapsed_ms >= self.policy.max_elapsed_ms) return false;
-        clock_mod.sleepNs(backoff_ns);
-        return true;
+        self.out_of_time = backoff_ns >= time_limit.remainingNs(time_limit.current()) or !time_limit.sleep(backoff_ns);
+        return !self.out_of_time;
+    }
+
+    /// Why `shouldRetry` returned false.
+    pub fn failure(self: RetryState) error{ Timeout, RetryExhausted } {
+        return if (self.out_of_time) error.Timeout else error.RetryExhausted;
     }
 };
 
@@ -712,4 +913,66 @@ test "retry state honors max_attempts" {
     try std.testing.expect(st.shouldRetry(&prng));
     try std.testing.expect(!st.shouldRetry(&prng));
     try std.testing.expectEqual(@as(u32, 2), st.attempt);
+    try std.testing.expectEqual(error.RetryExhausted, st.failure());
+}
+
+test "a retry is not waited for when the pause does not fit into the time left" {
+    // fips-exempt: non-security — deterministic test PRNG.
+    var prng = std.Random.DefaultPrng.init(1);
+    const scope = time_limit.start(20_000);
+    defer scope.end();
+    var st: RetryState = .{ .policy = .{ .initial_backoff_ms = 20_000_000, .max_backoff_ms = 20_000_000, .max_elapsed_ms = std.math.maxInt(u64) } };
+    try std.testing.expect(!st.shouldRetry(&prng));
+    try std.testing.expectEqual(error.Timeout, st.failure());
+    try std.testing.expect(!time_limit.hasPassed(time_limit.current()));
+}
+
+test "a pause between retries ends with the time limit" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var deadline: time_limit.Deadline = .{};
+    const scope = time_limit.follow(&deadline);
+    defer scope.end();
+    const Shutdown = struct {
+        fn run(shared: *time_limit.Deadline) void {
+            _ = time_limit.sleep(50 * std.time.ns_per_ms);
+            shared.shorten(time_limit.after(0));
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Shutdown.run, .{&deadline});
+    defer thread.join();
+    // fips-exempt: non-security — deterministic test PRNG.
+    var prng = std.Random.DefaultPrng.init(1);
+    var st: RetryState = .{ .policy = .{ .initial_backoff_ms = 20_000_000, .max_backoff_ms = 20_000_000, .max_elapsed_ms = std.math.maxInt(u64) } };
+    try std.testing.expect(!st.shouldRetry(&prng));
+    try std.testing.expectEqual(error.Timeout, st.failure());
+}
+
+test "a task of the pool is counted as ended only under the mutex" {
+    // Else `forceFlush` can miss it between its check and its sleep.
+    if (!build_options.use_devnw_pool) return error.SkipZigTest;
+    const Null = struct {
+        fn exportSpans(_: ?*anyopaque, _: []const SpanData) anyerror!SpanExportResult {
+            return .success;
+        }
+        fn shutdown(_: ?*anyopaque) void {}
+        fn flush(_: ?*anyopaque, _: u64) anyerror!void {}
+    };
+    var resource = Resource.init(std.testing.allocator);
+    defer resource.deinit();
+    const exporter: SpanExporter = .{ .ctx = null, .exportFn = Null.exportSpans, .shutdownFn = Null.shutdown, .forceFlushFn = Null.flush };
+    const bsp = try BatchSpanProcessor.init(std.testing.allocator, exporter, &resource, .{});
+    defer bsp.deinit();
+
+    bsp.pending_tasks = 1;
+    bsp.mutex.lock();
+    const thread = std.Thread.spawn(.{}, async_pool.drainCompleted, .{bsp}) catch |err| {
+        bsp.mutex.unlock();
+        return err;
+    };
+    _ = time_limit.sleep(50 * std.time.ns_per_ms);
+    const counted = @atomicLoad(u32, &bsp.pending_tasks, .acquire) == 0;
+    bsp.mutex.unlock();
+    thread.join();
+    try std.testing.expect(!counted);
+    try std.testing.expectEqual(0, bsp.pending_tasks);
 }

@@ -28,6 +28,9 @@ pub const TurnLock = struct {
     holder: ?*const u8 = null,
     first: ?*Waiter = null,
     last: ?*Waiter = null,
+    /// The lock was in use before a `fork`, so a thread may unlock what only
+    /// its counterpart in the parent has.
+    forked: bool = false,
     /// Threads that still use what the lock belongs to, for its owner.
     users: u32 = 0,
     /// How long `lockInTime` waits on a thread without a time limit. Set it
@@ -77,8 +80,11 @@ pub const TurnLock = struct {
 
     /// `unlock` for a caller that has called `open`.
     pub fn unlockOpened(self: *TurnLock) void {
-        // In a child that was forked by the holder.
-        if (self.holder != &this_thread) return;
+        if (self.holder != &this_thread) {
+            // Otherwise a thread would unlock what another one has.
+            std.debug.assert(self.forked);
+            return;
+        }
         const next = self.first orelse {
             self.holder = null;
             return;
@@ -101,6 +107,8 @@ pub const TurnLock = struct {
         const process = currentProcess();
         self.guard.lock(process);
         if (self.process == process) return;
+        // 0 before the first use.
+        self.forked = self.process != 0;
         self.process = process;
         self.holder = null;
         self.first = null;
@@ -253,13 +261,53 @@ test "a forked child does not wait for the threads of its parent" {
     turns.last = &absent;
     const pid = linux.fork();
     if (pid == 0) {
-        const got_it = turns.lockInTime();
-        turns.unlock();
-        linux.exit_group(@intFromBool(!got_it or turns.users != 0 or turns.isMine()));
+        turns.wait_ms = 1;
+        // Twice, because the first unlock hands the lock on if the queue of
+        // the parent is still there.
+        for (0..2) |_| {
+            if (!turns.lockInTime()) linux.exit_group(1);
+            turns.unlock();
+        }
+        linux.exit_group(@intFromBool(turns.users != 0 or turns.isMine()));
     }
     turns.close();
+    try std.testing.expectEqual(0, try exitStatus(pid));
+}
+
+fn exitStatus(pid: usize) !u32 {
+    const linux = std.os.linux;
     try std.testing.expectEqual(.SUCCESS, linux.errno(pid));
     var status: u32 = undefined;
     try std.testing.expectEqual(pid, linux.waitpid(@intCast(pid), &status, 0));
-    try std.testing.expectEqual(0, status);
+    return status;
+}
+
+test "only the thread that has the lock may unlock it, except after fork" {
+    if (builtin.os.tag != .linux or !std.debug.runtime_safety) return error.SkipZigTest;
+    const linux = std.os.linux;
+    // The failed assertion ends the process, so a child has to run into it.
+    const pid = linux.fork();
+    if (pid == 0) {
+        _ = linux.close(2);
+        _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+        const other_thread: u8 = 0;
+        var theirs: TurnLock = .{};
+        theirs.open();
+        theirs.holder = &other_thread;
+        theirs.close();
+        theirs.unlock();
+        linux.exit_group(0);
+    }
+    try std.testing.expect(try exitStatus(pid) != 0);
+
+    // A thread that had the lock when it called `fork` unlocks it there, too.
+    var mine: TurnLock = .{};
+    mine.lock();
+    const holder = linux.fork();
+    if (holder == 0) {
+        mine.unlock();
+        linux.exit_group(0);
+    }
+    mine.unlock();
+    try std.testing.expectEqual(0, try exitStatus(holder));
 }

@@ -16,8 +16,9 @@
 // signal the exporter is for.
 //
 // It does not know about other threads. An exporter must not wait for a
-// thread that ends a span, logs a record or calls `forceFlush`: that thread
-// waits for the exporter in turn. It gives up after `TurnLock.wait_ms`.
+// thread that ends a span, logs a record or calls `forceFlush` or `shutdown`:
+// that thread waits for the exporter in turn. The first three give up after
+// `TurnLock.wait_ms`; `shutdown` waits until the exporter returns.
 
 const std = @import("std");
 const time_limit = @import("../internal/time_limit.zig");

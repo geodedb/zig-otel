@@ -118,6 +118,11 @@ until the system gives up. An exporter with 16 such threads warns once, and
 drops telemetry without trying to send it until one of them ends. The limit is
 separate for each exporter, so a broken trace endpoint does not stop logs.
 
+An OTLP/HTTP export whose connection ends without an answer is sent again, also
+when that happens within a TLS record. A connection that is cut during the TLS
+handshake is not tried again: the standard library reports it like any other
+failure of the handshake, such as an invalid certificate.
+
 `forceFlush(timeout_ms)` limits all exports of a provider together and returns
 the error of one that failed. Shutdown takes up to 5 seconds, including an
 export already running, and does not repeat one that timed out; the metric
@@ -131,18 +136,22 @@ limit. Spans that end during shutdown are dropped and do not prolong it.
 `deinit` waits for every thread in the `BatchSpanProcessor`, but cannot see one
 that comes later, so the program must end no spans during or after it. An
 exporter must not call `deinit`: it would wait for itself. `shutdown` of its
-own processor is ignored with a warning.
+own processor or metric reader is ignored with a warning. An exporter that two
+of them share is called by both at once and has to synchronize itself.
 
 Nor may an exporter wait for another thread that ends spans, logs or calls
-`forceFlush`, because that waits for the exporter. The thread gives up at its
-time limit, or after 5 seconds if it has none: a simple processor then counts
-the item as lost, a batch processor keeps it queued. Threads get their turns in
-order of arrival (`src/internal/turn_lock.zig`, `test/serial_export.zig`).
+`forceFlush` or `shutdown`, because that waits for the exporter. The thread
+gives up at its time limit, or after 5 seconds if it has none: a simple
+processor then counts the item as lost, a batch processor keeps it queued. Only
+`shutdown` waits until the exporter returns. Threads get their turns in order
+of arrival (`src/internal/turn_lock.zig`, `test/serial_export.zig`).
 
 After `fork`, a simple processor works in the child although another thread of
 the parent was exporting. The batch processor and the metric reader do not:
 their threads and locks are not carried over, so create the providers in the
-child.
+child. An allocator with locks of its own, such as `std.heap.smp_allocator`,
+can also hang the child if another thread was allocating during the `fork`;
+`std.heap.page_allocator` has none.
 
 A simple processor exports in the call that ends the span or logs the record.
 A failure is counted there, returned by the next `forceFlush`, and named in one

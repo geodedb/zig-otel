@@ -92,7 +92,9 @@ one more resource attribute, `service.name`.
   counts the spans of failed exports.
 - An OTLP/HTTP export is tried again when the connection ends without an
   answer, as the specification asks. The collector may then get it twice.
-  This includes a TLS connection that is cut within a record (ENG-8204).
+  This includes a TLS connection that is cut within a record, but not one that
+  is cut during the handshake, which cannot be told from other failures there
+  (ENG-8204).
 - Of an OTLP/HTTP response, the SDK reads only the first 1024 bytes, or 64 KiB
   of JSON, does not ask for compression and closes the connection. A response with a status but
   an incomplete body or an unknown content encoding counts by its status.
@@ -101,15 +103,30 @@ one more resource attribute, `service.name`.
   for 5 seconds if they have none (`serial.turns.wait_ms`). The item is then
   dropped and counted in `failures`. `forceFlush` waits for the exports that
   began before it, and shutdown gives them up to 5 seconds (ENG-8277).
+- Taking turns has a price when several threads end spans at the same moment
+  and the exporter returns at once, because each turn wakes a thread. On a
+  heavily loaded machine with 32 processors, a `SimpleSpanProcessor` passed
+  about 25,000 to 90,000 spans per second from 4 or 16 threads, and 0.7 to 2.5
+  million from one. Without turns it had been 1.6 million from 4 threads and 3
+  million from 16, but with overlapping calls. Spinning before the wait did not
+  help. Use the `BatchSpanProcessor` in programs that end many spans
+  (ENG-8277).
 - An exporter must not wait for a thread that ends spans, logs or calls
-  `forceFlush`: that thread waits for the exporter, until the limits above
+  `forceFlush` or `shutdown`: that thread waits for the exporter, until the
+  limits above, or in `shutdown` until the exporter returns (ENG-8277).
+- An exporter shared by two processors or readers is called by both at once and
+  has to synchronize itself; each of them takes turns only for its own calls
+  (ENG-8277).
+- `PeriodicMetricReader.forceFlush` returns `error.ReaderShutDown` after
+  `shutdown`. Before, it called the exporter that had been shut down
   (ENG-8277).
 - Spans and log records that an exporter produces itself are not exported by
   the simple processors, which count them in `serial.suppressed` and name the
   number in a warning at shutdown. In a
   `BatchSpanProcessor` they wait for the next export. `forceFlush` returns
   `error.CalledByExporter` when an exporter calls it, and a shutdown called by
-  the exporter of the processor is ignored with a warning (ENG-8277).
+  the exporter of the processor or metric reader is ignored with a warning
+  (ENG-8277).
 - `forceFlush` of a `BatchSpanProcessor` exports the spans that were queued
   when it was called, not those added later. An exporter that ended a span in
   each export kept it going until its limit (ENG-8277).

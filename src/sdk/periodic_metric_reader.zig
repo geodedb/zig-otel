@@ -289,10 +289,15 @@ pub const PeriodicMetricReader = struct {
     /// An export that is already running gets up to
     /// `time_limit.shutdown_timeout_ms` to end, and after it a last one gets
     /// as much again. The last one is left out if the running one timed out.
-    /// An exporter that ignores this limit prolongs the wait. Neither this nor
-    /// `deinit` may be called by the exporter or an instrument's callback: the
-    /// reader's thread would wait for itself.
+    /// An exporter that ignores this limit prolongs the wait. Called by the
+    /// exporter or an instrument's callback, this does nothing but log a
+    /// warning, because it would wait for its own caller.
     pub fn shutdown(self: *PeriodicMetricReader) void {
+        if (serial_export.calledByOwnExporter(&self.export_mutex, "metrics")) return;
+        self.finish();
+    }
+
+    fn finish(self: *PeriodicMetricReader) void {
         self.mu.lock();
         if (self.state == .stopped) {
             self.mu.unlock();
@@ -331,10 +336,13 @@ pub const PeriodicMetricReader = struct {
         try self.collectAndExport();
     }
 
+    /// Must not be called by the exporter or an instrument's callback: the
+    /// reader's thread would wait for itself. It is not ignored there like
+    /// `shutdown`, because the caller goes on to free what the export uses.
     pub fn deinit(self: *PeriodicMetricReader) void {
-        // Idempotent shutdown so callers that wire `defer reader.deinit()`
-        // before calling `start()` still tear down cleanly.
-        self.shutdown();
+        // Idempotent, so callers that wire `defer reader.deinit()` before
+        // calling `start()` still tear down cleanly.
+        self.finish();
     }
 
     fn timerLoop(self: *PeriodicMetricReader) void {

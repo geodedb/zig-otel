@@ -508,6 +508,56 @@ test "shutdown called by the exporter is ignored" {
     try std.testing.expectEqual(1, batch.shutdowns);
 }
 
+/// Calls the shutdown of its reader in each export.
+const ReaderCloser = struct {
+    reader: ?*otel.sdk.periodic_metric_reader.PeriodicMetricReader = null,
+    exports: std.atomic.Value(u32) = .init(0),
+    shutdowns: std.atomic.Value(u32) = .init(0),
+
+    fn exportMetrics(ctx: ?*anyopaque, _: []const exp.MetricData) anyerror!exp.SpanExportResult {
+        const self: *ReaderCloser = @ptrCast(@alignCast(ctx.?));
+        self.reader.?.shutdown();
+        _ = self.exports.fetchAdd(1, .acq_rel);
+        return .success;
+    }
+
+    fn shutdown(ctx: ?*anyopaque) void {
+        const self: *ReaderCloser = @ptrCast(@alignCast(ctx.?));
+        _ = self.shutdowns.fetchAdd(1, .acq_rel);
+    }
+};
+
+test "shutdown of a metric reader called by its exporter is ignored" {
+    if (build_options.otel_disabled) return error.SkipZigTest;
+    var mp = try otel.sdk.metrics.MeterProvider.init(allocator, .{});
+    defer mp.deinit();
+    const counter = try mp.meter(.{ .name = "eng-8277" }).counter(.{ .name = "work", .kind = .counter });
+    counter.add(1, &.{});
+    // The export runs on this thread, and on that of the reader.
+    for ([_]bool{ false, true }) |started| {
+        if (started and builtin.single_threaded) continue;
+        var closer: ReaderCloser = .{};
+        var reader = try otel.sdk.periodic_metric_reader.PeriodicMetricReader.init(allocator, &mp, .{
+            .ctx = &closer,
+            .exportFn = ReaderCloser.exportMetrics,
+            .shutdownFn = ReaderCloser.shutdown,
+            .forceFlushFn = noFlush,
+        }, .{});
+        closer.reader = &reader;
+        if (started) try reader.start();
+        try reader.forceFlush(20_000);
+        try reader.forceFlush(20_000);
+        try std.testing.expectEqual(2, closer.exports.load(.acquire));
+        try std.testing.expectEqual(0, closer.shutdowns.load(.acquire));
+        // Still works from outside, with a last export, and only once.
+        reader.deinit();
+        reader.deinit();
+        try std.testing.expectEqual(3, closer.exports.load(.acquire));
+        try std.testing.expectEqual(1, closer.shutdowns.load(.acquire));
+        try std.testing.expectError(error.ReaderShutDown, reader.forceFlush(20_000));
+    }
+}
+
 test "a forked child exports although a thread of its parent did" {
     if (build_options.otel_disabled or builtin.single_threaded) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
